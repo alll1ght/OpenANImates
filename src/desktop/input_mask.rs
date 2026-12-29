@@ -1105,6 +1105,21 @@ pub fn inspect_input_mask(args: &[String]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn solid_linear_plateau_matches_mask_at_full_cutoff() {
+        let mut pixels = [255u8; 8*8*4];
+        pixels[3] = 0; // keep the mask active outside the tested triangle
+        let mask = Coverage::fragment([8,8], &pixels, [TextureWrapMode::ClampToEdge;2],
+            TextureFilter::Linear, gltf::material::AlphaMode::Mask, 1., 1.).unwrap();
+        let uv = [Pos2::new(0.25,0.25), Pos2::new(0.625,0.25), Pos2::new(0.25,0.625)];
+        assert!(mask.solid_uv_bounds(uv, &std::cell::Cell::new(1024)));
+        for i in 0..=65536 {
+            let t = i as f32 / 65536.;
+            assert!(mask.visible(uv[1] + (uv[2]-uv[1])*t, false));
+        }
+        assert!(!mask.visible(Pos2::new(0.0625,0.0625),false));
+    }
+
     fn has(rects: &[[i32; 4]], x: i32, y: i32) -> bool {
         rects
             .iter()

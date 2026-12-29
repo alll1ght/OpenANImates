@@ -253,11 +253,19 @@ pub(super) fn inspect(rig: &Rig, names: &[&str], world: &[Mat4]) -> Vec<Diagnost
     }
     let palettes: Vec<Vec<Mat4>> = rig.skins.iter().map(|s| s.joints.iter().zip(&s.inverse)
         .map(|(&j, inv)| world[j] * *inv).collect()).collect();
-    rig.parts.iter().map(|part| {
+    // vertex_group keys include node, skin, position, joint and morph accessors.
+    // Retain a pose only until its last material has been inspected.
+    let mut last = std::collections::HashMap::new();
+    for (i, part) in rig.parts.iter().enumerate() { last.insert(part.vertex_group, i); }
+    let mut poses = std::collections::HashMap::new();
+    let mut used = Vec::new();
+    rig.parts.iter().enumerate().map(|(index,part)| {
         let mut e = Evidence::default();
-        let mut used = vec![false; part.positions.len()];
+        used.clear();
+        used.resize(part.positions.len(),false);
         for &idx in &part.indices { used[idx as usize] = true; }
-        let (points, _) = rig.posed_part(part, &rig.weights, &palettes, world);
+        let points = poses.entry(part.vertex_group).or_insert_with(||
+            rig.pose_vertices::<false>(part, &rig.weights, &palettes, world).0);
         let regional_frame = frame.filter(|_| part.tags.role == Role::Stockings &&
             part.garment_diagnostic.regional_material_hint()).and_then(|(foot,height,hips)| {
                 let knees=[(y("leftLowerLeg")?-foot)/height,(y("rightLowerLeg")?-foot)/height];
@@ -304,6 +312,7 @@ pub(super) fn inspect(rig: &Rig, names: &[&str], world: &[Mat4]) -> Vec<Diagnost
                 e.hips_y = Some(hips);
             }
         }
+        if last[&part.vertex_group] == index { poses.remove(&part.vertex_group); }
         let mut d=part.garment_diagnostic.clone().finish(e);
         if let (Some((_,_,hips,knees)),Some(vertices)) = (regional_frame,regional) {
             let r=garment_regions::analyze(&vertices,&part.indices,knees,hips);

@@ -5927,8 +5927,14 @@ impl Rig {
     fn posed_part(&self, part: &Primitive, weights: &[Vec<f32>], palettes: &[Vec<Mat4>], world: &[Mat4])
         -> (Vec<Vec3>, Vec<Option<Target>>)
     {
+        self.pose_vertices::<true>(part, weights, palettes, world)
+    }
+
+    fn pose_vertices<const TARGETS: bool>(&self, part: &Primitive, weights: &[Vec<f32>], palettes: &[Vec<Mat4>], world: &[Mat4])
+        -> (Vec<Vec3>, Vec<Option<Target>>)
+    {
             let mut points = Vec::with_capacity(part.positions.len());
-            let mut targets = Vec::with_capacity(part.positions.len());
+            let mut targets = Vec::with_capacity(if TARGETS { part.positions.len() } else { 0 });
             let active = part
                 .morphs
                 .iter()
@@ -5976,7 +5982,7 @@ impl Rig {
                     )
                 };
                 points.push((p - self.center) * self.scale);
-                targets.push(target);
+                if TARGETS { targets.push(target); }
             }
             (points, targets)
     }

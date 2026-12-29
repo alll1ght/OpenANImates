@@ -821,8 +821,10 @@ pub(super) struct Assets {
 impl Assets {
     pub(super) fn foot_image(&self, part:usize) -> Option<usize> {
         let id=self.materials.get(part)?.maps[0]?.image;
-        if self.materials.iter().enumerate().any(|(i,m)| i!=part &&
-            m.maps.iter().flatten().any(|m|m.image==id)) { return None; }
+        // Only the base-colour slot being edited may reference this atlas.
+        if self.materials.iter().enumerate().any(|(i,m)|
+            m.maps.iter().enumerate().any(|(slot,map)| (i!=part || slot!=0)
+                && map.as_ref().is_some_and(|map|map.image==id))) { return None; }
         Some(id)
     }
     // Supply a colour gutter around opaque stocking islands before the

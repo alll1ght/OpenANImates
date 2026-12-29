@@ -59,8 +59,10 @@ void deform(uint id:SV_DispatchThreadID){
         float4 info=pose[(uint)C[45].x+(uint)vertices[k+24]];
         uint base=(uint)info.x;
         if(base){
-            delta=pose[base+(uint)info.y*(uint)vertices[k+25]].xyz;
-            if(info.y>1){
+            float4 correction=pose[base+(uint)info.y*(uint)vertices[k+25]];
+            delta=correction.xyz;
+            // CPU marks every vertex incident to a changed triangle.
+            [branch] if(info.y>1 && correction.w>0){
                 float2 ring=rig[(uint)vertices[k+26]].xy;
                 float3 before=0,after=0;
                 float shift=0;
