@@ -873,6 +873,7 @@ struct App {
     /// An outfit being changed with a snap of the fingers.
     switching: Option<Switch>,
     avatar_change: Option<avatar_change::Change>,
+    avatar_status: Option<avatar_change::Status>,
     /// An authored motion being played: its name, when it began, and how many knocks have landed.
     performing: Option<(String, u64, usize)>,
     /// Whether the angry emotion burst before the final 3 hard knocks has already fired.
@@ -1032,6 +1033,7 @@ impl Default for App {
             releasing: None,
             switching: None,
             avatar_change: None,
+            avatar_status: None,
             performing: None,
             knock_angry_triggered: false,
             knock_anchor: None,
@@ -1613,19 +1615,32 @@ impl App {
                 // If the chosen GLB/glTF lives inside an OpenANImates package folder (`avatar.json`),
                 // load the full package automatically so outfits, surface profiles, and rig-dynamics work.
                 if let Some(manifest) = path.parent().map(|d| d.join("avatar.json")).filter(|m| m.is_file()) {
-                    if let Ok(pkg) = crate::avatar::Package::open(&manifest) {
-                        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                        let matched_outfit = pkg.1.wardrobe.outfits.iter().find(|o| {
-                            o.asset.as_deref().and_then(|p| Path::new(p).file_name()).and_then(|s| s.to_str()) == Some(fname)
-                        }).map(|o| o.id.clone());
-                        let (mut p, mut state) = self.saved.stage_avatar(&self.state, Some(&manifest))?;
-                        if let Some(oid) = matched_outfit {
-                            if let Some(sel) = state.select(&oid) {
-                                state.set_outfit(sel);
-                                p.capture(&state, &self.chat);
+                    if let Ok((_,pkg))=crate::avatar::Package::open(&manifest) {
+                        if avatar_change::package_contains(&pkg,&path) {
+                            let (mut p, mut state)=self.saved.stage_avatar(&self.state,Some(&manifest))?;
+                            // Canonical equality identifies the exact package member, including hair variants.
+                            if !p.selected_asset(&state).is_some_and(|asset|avatar_change::same_file(asset,&path)) {
+                                let mut matched=false;
+                                for outfit in &pkg.wardrobe.outfits {
+                                    let Some(sel)=state.select(&outfit.id) else {continue};
+                                    state.set_outfit(sel);
+                                    if let Some((hair,_))=outfit.hair_assets.iter().find(|(_,asset)|avatar_change::same_file(asset,&path)) {
+                                        state.set_hairstyle(hair.clone());
+                                    } else if outfit.asset.as_deref().or(pkg.asset.as_deref()).is_some_and(|asset|avatar_change::same_file(asset,&path)) {
+                                        // A hairstyle override must not silently substitute another model.
+                                        if outfit.hair_assets.contains_key(&state.hairstyle) {
+                                            let mut base="default".to_owned();
+                                            while outfit.hair_assets.contains_key(&base){base.push('_');}
+                                            state.set_hairstyle(base);
+                                        }
+                                    }
+                                    if p.selected_asset(&state).is_some_and(|asset|avatar_change::same_file(asset,&path)) {matched=true;break;}
+                                }
+                                if !matched {return Err(i18n::tr("Пакет не позволяет выбрать указанный файл").into_owned());}
                             }
+                            p.capture(&state,&self.chat);
+                            return self.commit_avatar(ctx,p,state);
                         }
-                        return self.commit_avatar(ctx, p, state);
                     }
                 }
                 (Some(path), true)
@@ -3253,6 +3268,11 @@ impl App {
 
                 let mut render_content = |this: &mut Self, ui: &mut egui::Ui, avatar_choice: &mut Option<AvatarSelection>, close: &mut bool| {
                     *close |= theme::header(ui, this.settings_page.title());
+                    if let Some(status) = &this.avatar_status {
+                        if status.show_in_settings(ui) {
+                            this.avatar_status = None;
+                        }
+                    }
                     if let Some(parent) = this.settings_page.parent() {
                         ui.add_space(4.);
                         if theme::quiet(ui, "← Назад").clicked() {
