@@ -644,11 +644,12 @@ impl Profile {
                 }
             }
             s.install_wardrobe(wardrobe, false);
-            if let Some(h) = &self.package_hairstyle {
-                s.set_hairstyle(h.clone());
-            }
             if let Some(o) = self.package_outfit.as_ref().and_then(|id| s.select(id)) {
                 s.set_outfit(o);
+            }
+            // An outfit can set its own hairstyle. Restore the selected file last.
+            if let Some(h) = &self.package_hairstyle {
+                s.set_hairstyle(h.clone());
             }
             return;
         }
@@ -994,4 +995,23 @@ fn catalog_asset<'a>(catalog: &'a crate::wardrobe::Wardrobe, s: &Companion) -> O
         .find(|o| o.id == s.outfit_id())
         .and_then(|o| o.hair_assets.get(&s.hairstyle).or(o.asset.as_ref()))
         .map(PathBuf::as_path)
+}
+
+#[test]
+fn package_restore_preserves_hair_variant_and_base_selection() {
+    let mut wardrobe = crate::wardrobe::Wardrobe::preset(false);
+    let entry = &mut wardrobe.outfits[0];
+    entry.asset = Some("base.glb".into());
+    entry.hairstyle = Some("bun".into());
+    entry.hair_assets.insert("bun".into(), "bun.glb".into());
+    entry.hair_assets.insert("braid".into(), "braid.glb".into());
+    let mut profile = Profile::default();
+    profile.package_outfit = Some(entry.id.clone());
+    profile.package = Some(crate::avatar::Package { asset: None, wardrobe: wardrobe.into() });
+    for (hair, file) in [(None, "bun.glb"), (Some("braid"), "braid.glb"), (Some("default"), "base.glb")] {
+        profile.package_hairstyle = hair.map(String::from);
+        let mut restored = Companion::default();
+        profile.apply_outfit(&mut restored);
+        assert_eq!(profile.selected_asset(&restored), Some(Path::new(file)));
+    }
 }
