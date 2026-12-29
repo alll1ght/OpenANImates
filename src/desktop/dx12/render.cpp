@@ -745,6 +745,86 @@ struct DX {
     ok(cmd->Close());
   }
 
+  // Private offscreen shoe renderer. The immutable device objects, original
+  // full-resolution mipmapped textures and sampler tables have shared COM
+  // ownership. Render targets, descriptor heaps, streams, depth/history and
+  // command queue are independent; live composition/geometry is untouched.
+  std::unique_ptr<DX> props;
+  DX(DX &shared) : d(shared.d), root(shared.root), cs(shared.cs),
+      samplers(shared.samplers),
+      samplerStep(shared.samplerStep), textures(shared.textures),
+      step(shared.step) {
+    fullScene = true;
+    resizeProbe = false;
+    verifyCrop = false;
+    fullUpload = true;
+    serial = false;
+    hairSeam = shared.hairSeam;
+    for (u i=0;i<3;i++) for(u j=0;j<6;j++) variants[i][j]=shared.variants[i][j];
+    for(u i=6;i<10;i++) ps[i]=shared.ps[i];
+    for(u i=0;i<2;i++) post[i]=shared.post[i];
+    D3D12_COMMAND_QUEUE_DESC desc{};
+    ok(d->CreateCommandQueue(&desc,IID_PPV_ARGS(&q)));
+    ok(d->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&f)));
+    ok(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&a)));
+    ok(d->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,a.Get(),0,IID_PPV_ARGS(&cmd)));
+    ok(cmd->Close());
+    auto heap=[&](D3D12_DESCRIPTOR_HEAP_TYPE type,u count,bool visible,auto &out){
+      D3D12_DESCRIPTOR_HEAP_DESC desc{type,count};
+      if(visible)desc.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+      ok(d->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&out)));
+    };
+    heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,6,false,rtv);
+    heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV,3,false,dsv);
+    heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,u(textures.size())+5,true,srv);
+    // resize() uses slot zero for compositing. No swapchain, HWND or GUI is
+    // created in this context.
+    heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,true,guiHeap);
+    for(u i=0;i<textures.size();i++)
+      d->CreateShaderResourceView(textures[i].Get(),nullptr,cpu(i));
+    damage.resize(textures.size()/14);
+    lastMask.resize(textures.size()/14);
+    D3D12_RESOURCE_DESC t{};
+    t.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;t.Width=t.Height=1024;
+    t.DepthOrArraySize=t.MipLevels=t.SampleDesc.Count=1;
+    t.Format=DXGI_FORMAT_R32_TYPELESS;t.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    shadow=resource(t,D3D12_HEAP_TYPE_DEFAULT,read);
+    D3D12_DEPTH_STENCIL_VIEW_DESC zv{};
+    zv.Format=DXGI_FORMAT_D32_FLOAT;zv.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2D;
+    d->CreateDepthStencilView(shadow.Get(),&zv,zbuf(1));
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format=DXGI_FORMAT_R32_FLOAT;view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.Texture2D.MipLevels=1;
+    d->CreateShaderResourceView(shadow.Get(),&view,cpu(u(textures.size())));
+  }
+  // Render exactly the isolated model's shader passes, never capture the
+  // desktop or the avatar HWND. One bounded readback per click/docking frame.
+  // Cache the small targets between frames, and keep the live renderer resident.
+  vector<b> propPixels(const Frame &x,bool reference){
+    check(x.w && x.h && x.w<=1024 && x.h<=1024 && x.nv && !x.nfixed);
+    DX *ctx=this;
+    if(!reference){
+      if(!props)props=make_unique<DX>(*this);
+      ctx=props.get();
+    }
+    const bool saved=ctx->fullScene;
+    ctx->fullScene=true;
+    try{
+      ctx->frame(x);
+      auto out=ctx->snapshot(!reference);
+      ctx->fullScene=saved;
+      check(out.size()==size_t(x.w)*x.h*4);
+      // The post shader writes premultiplied RGBA. Layered Win32 windows want BGRA.
+      for(size_t i=0;i<out.size();i+=4){
+        swap(out[i],out[i+2]);
+        // HDR bloom may exceed straight colour=1 at a translucent edge;
+        // UpdateLayeredWindow requires RGB <= alpha in its premultiplied bitmap.
+        for(int k=0;k<3;k++)out[i+k]=min(out[i+k],out[i+3]);
+      }
+      return out;
+    }catch(...){ctx->fullScene=saved;throw;}
+  }
   // Build the complete mip chain once per distinct source image, including
   // alpha.
   Res uploadTexture(const Image &im, u channels) {
@@ -952,13 +1032,17 @@ struct DX {
 
   // Optional comparison of two renders of the identical pose. Never read
   // pixels back in normal operation. Compare pre-egui premultiplied RGBA.
-  vector<b> snapshot() {
+  Res propReadback;
+  vector<b> snapshot(bool append=false) {
     retire();
-    finishScene();
-    begin();
+    if(!append || !recordingScene){finishScene();begin();}
     u pitch = (4 * W + 255) & ~255u;
-    auto buffer = buf(pitch * H, D3D12_HEAP_TYPE_READBACK,
-                      D3D12_RESOURCE_STATE_COPY_DEST);
+    Res buffer;
+    if(append){
+      if(!propReadback || propReadback->GetDesc().Width < pitch * H)
+        propReadback=buf(pitch * H,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+      buffer=propReadback;
+    }else buffer=buf(pitch * H,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
     src.pResource = color.Get();
     dst.pResource = buffer.Get();
@@ -969,6 +1053,7 @@ struct DX {
     transition(color, D3D12_RESOURCE_STATE_COPY_SOURCE, read);
     submit();
     sync();
+    recordingScene=false;
     b *pixels;
     ok(buffer->Map(0, nullptr, (void **)&pixels));
     vector<b> out(W * H * 4);
@@ -1372,6 +1457,17 @@ extern "C" __declspec(dllexport) int ani_frame(const Frame *x) {
   } catch (const exception &e) {
     note("frame failure %s", e.what());
     return 0;
+  }
+}
+extern "C" __declspec(dllexport) int ani_capture_prop(const Frame *x,b *rgba,
+    size_t bytes,u reference){
+  try{
+    check(renderer && x && rgba && x->w<=1024 && x->h<=1024 && bytes==size_t(x->w)*x->h*4);
+    auto pixels=renderer->propPixels(*x,reference!=0);
+    memcpy(rgba,pixels.data(),bytes);
+    return 1;
+  }catch(const exception &e){
+    note("offscreen prop failure %s",e.what());return 0;
   }
 }
 static void ensure() {

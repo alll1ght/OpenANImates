@@ -7,11 +7,11 @@ use windows_sys::Win32::{
     Graphics::{
         Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Gdi::{
-            ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
+            ClientToScreen, MonitorFromPoint, MONITOR_DEFAULTTONEAREST, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
         },
     },
     UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+        GetCursorPos, EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
         IsWindowVisible, IsZoomed, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     },
 };
@@ -46,6 +46,14 @@ impl Overlay {
             origin,
             client_offset: point(client.x, client.y, scale) - origin,
         })
+    }
+
+    pub(super) fn monitor(&self)->Option<Rect>{
+        let monitor=unsafe{MonitorFromWindow(self.hwnd,MONITOR_DEFAULTTONEAREST)};
+        let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
+        if monitor.is_null() || unsafe{GetMonitorInfoW(monitor,&mut info)}==0{return None;}
+        let r=info.rcMonitor;
+        Some(Rect::from_min_max(point(r.left,r.top,self.scale),point(r.right,r.bottom,self.scale)))
     }
 
     pub(super) fn move_to(&self, target: Pos2) -> bool {
@@ -166,6 +174,20 @@ fn is_fullscreen(hwnd: HWND, bounds: RECT) -> bool {
 
 fn point(x: i32, y: i32, scale: f32) -> Pos2 {
     pos2(x as f32 / scale, y as f32 / scale)
+}
+
+pub(super) fn cursor_at(scale:f32)->Option<Pos2>{
+    let mut p=POINT::default();
+    (unsafe{GetCursorPos(&mut p)}!=0).then(||point(p.x,p.y,scale))
+}
+
+pub(super) fn monitor_at(at:Pos2,scale:f32)->Option<Rect>{
+    let p=POINT{x:(at.x*scale).round() as i32,y:(at.y*scale).round() as i32};
+    let monitor=unsafe{MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST)};
+    let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
+    if monitor.is_null() || unsafe{GetMonitorInfoW(monitor,&mut info)}==0{return None;}
+    let r=info.rcMonitor;
+    Some(Rect::from_min_max(point(r.left,r.top,scale),point(r.right,r.bottom,scale)))
 }
 
 pub(super) fn enumerate(scale: f32) -> Vec<Surface> {

@@ -14,6 +14,15 @@ pub(super) struct Coverage {
     filter: TextureFilter,
 }
 impl Coverage {
+    pub(super) fn alpha_mask(&self) -> Option<(&[u8], f32)> {
+        self.sampled.as_ref().map(|(a,t)|(a.as_slice(),*t))
+    }
+    pub(super) fn cover_texels(&mut self, patch: &[(usize,usize)]) {
+        if let Some((a,_)) = &mut self.sampled {
+            for &(dst,_) in patch { a[dst]=255; }
+        }
+    }
+
     pub fn new(
         size: [usize; 2],
         rgba: &[u8],
@@ -297,6 +306,12 @@ fn visible_face<'a, 'b>(
     p: Pos2,
 ) -> Option<&'a Projected> {
     nearest_face(faces,model,coverage,p,glam::Vec3::Z).map(|(face,_)|face)
+}
+/// Exact front visible triangle. Never guess a shoe from a screen-space foot
+/// rectangle (which would steal normal IK grabs whenever the feet overlap).
+pub(super) fn shoe_hit(faces:&[Projected],model:&Model,rig:&Rig,at:Pos2,view:View)->Option<usize>{
+    let (face,_)=nearest_face(faces,model,|i|rig.coverage(i),at,view.rot().inverse()*glam::Vec3::Z)?;
+    model.shoe_sides.get(&face.4?.source).copied()
 }
 fn nearest_face<'a,'b>(
     faces:&'a [Projected],model:&Model,coverage:impl Fn(usize)->Option<&'b Coverage>,

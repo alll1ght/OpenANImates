@@ -12,6 +12,9 @@ use super::{scene::{Model,Projected,View},rig::decode_image};
 #[path="surface_post.rs"]
 mod post;
 
+#[path="shoe_material_paint.rs"]
+pub(super) mod prop_paint;
+
 #[derive(Clone,Copy,Deserialize)]
 struct TextureRef { index:usize }
 #[derive(Clone,Deserialize)]
@@ -713,6 +716,66 @@ impl Material {
         Some([rs[m], gs[m], bs[m]])
     }
 }
+// Correct a low-contrast colour step between matched chart edges without
+// touching alpha, hard borders, or pixels far from the seam.
+fn soften_ankle_join(rgba:&mut [u8], [w,h]:[usize;2], edges:&[[egui::Pos2;4]]) {
+    let size=Vec2::new(w as f32,h as f32);
+    let at=|q:Vec2| (q.x>=0. && q.y>=0. && q.x<size.x && q.y<size.y)
+        .then(||4*(q.y as usize*w+q.x as usize));
+    let color=|i| Vec3::new(rgba[i] as f32,rgba[i+1] as f32,rgba[i+2] as f32);
+    let radius=(w.min(h)/144).clamp(2,16) as i32;
+    let mut edits=HashMap::<usize,(f32,Vec3)>::new();
+    let mut budget=4_000_000usize;
+    'seams: for &edge in edges {
+        let [a,b,c,d]=edge.map(|p|Vec2::new(p.x,p.y)*size);
+        let steps=(a.distance(b).max(c.distance(d))*0.5).ceil() as usize;
+        if steps==0 || steps>4096 {continue;}
+        for step in 0..=steps {
+            let t=step as f32/steps as f32;
+            let (p,q)=(a.lerp(b,t),c.lerp(d,t));
+            let (Some(i),Some(j))=(at(p),at(q)) else{continue};
+            if rgba[i+3]<250 || rgba[j+3]<250 {continue;}
+            let diff=color(j)-color(i);
+            if diff.abs().max_element()>32. {continue;}
+            for (origin,source,change) in [(p,i,diff),(q,j,-diff)] {
+                let cost=(2*radius+1).pow(2) as usize;
+                if cost>budget{break 'seams;}
+                budget-=cost;
+                for y in -radius..=radius {for x in -radius..=radius {
+                    let pos=origin.floor()+Vec2::new(x as f32+0.5,y as f32+0.5);
+                    let Some(k)=at(pos) else{continue};
+                    let t=1.-origin.distance(pos)/radius as f32;
+                    if t<=0. || rgba[k+3]<250 || (color(k)-color(source)).abs().max_element()>35. {continue;}
+                    let entry=edits.entry(k).or_default();
+                    if t>entry.0{*entry=(t,change*0.5);}
+                }}
+            }
+        }
+    }
+    #[cfg(test)] eprintln!("ankle: {} borders, {} affected texels, budget {}",edges.len(),edits.len(),budget);
+    for (i,(t,delta)) in edits {
+        let v=Vec3::new(rgba[i] as f32,rgba[i+1] as f32,rgba[i+2] as f32)+delta*t*t*(3.-2.*t);
+        rgba[i..i+3].copy_from_slice(&v.round().to_array().map(|x|x as u8));
+    }
+}
+
+#[test]
+fn ankle_join_preserves_alpha_and_contrasting_patterns(){
+    use egui::pos2;
+    let edge=[[pos2(0.25,0.2),pos2(0.25,0.8),pos2(0.75,0.2),pos2(0.75,0.8)]];
+    let mut bytes=[100u8,100,100,255].repeat(64*64);
+    for (i,p) in bytes.chunks_exact_mut(4).enumerate(){
+        if i%64>32{p[0]=114;}
+    }
+    let at=4*(32*64+16);
+    bytes[at+4]=200;
+    bytes[at-1]=0;
+    soften_ankle_join(&mut bytes,[64,64],&edge);
+    assert!(bytes[at]>100 && bytes[at]<114);
+    assert_eq!(bytes[at+4],200);
+    assert_eq!(bytes[at-1],0);
+}
+
 pub(super) struct Assets {
     materials:Vec<Material>,
     images:Mutex<Option<HashMap<usize,image::RgbaImage>>>,
@@ -720,6 +783,41 @@ pub(super) struct Assets {
     light:Option<Light>,
 }
 impl Assets {
+    pub(super) fn foot_image(&self, part:usize) -> Option<usize> {
+        let id=self.materials.get(part)?.maps[0]?.image;
+        if self.materials.iter().enumerate().any(|(i,m)| i!=part &&
+            m.maps.iter().flatten().any(|m|m.image==id)) { return None; }
+        Some(id)
+    }
+    pub(super) fn fill_foot_texels(&self, id:usize, dims:[usize;2], patch:&[(usize,usize)], edges:&[[egui::Pos2;4]]) -> bool {
+        let Ok(mut guard)=self.images.lock() else { return false; };
+        let Some(img)=guard.as_mut().and_then(|images| images.get_mut(&id)) else { return false; };
+        if img.dimensions()!=(dims[0] as u32,dims[1] as u32) { return false; }
+        let rgba:&mut [u8]=img.as_mut();
+        // Smooth the propagated colours within the repaired region only.
+        // Leave unmasked alpha and all unrelated UV islands untouched.
+        let w=dims[0];
+        let index:HashMap<usize,usize>=patch.iter().enumerate().map(|(i,&(dst,_))|(dst,i)).collect();
+        let mut colors:Vec<_>=patch.iter().map(|&(_,src)|glam::Vec3::new(
+            rgba[src*4] as f32,rgba[src*4+1] as f32,rgba[src*4+2] as f32)).collect();
+        let mut next=colors.clone();
+        let neighbors:Vec<_>=patch.iter().enumerate().map(|(i,&(p,_))|{
+            [p.wrapping_sub(w),p+w,if p%w>0{p-1}else{p},if p%w+1<w{p+1}else{p}]
+                .map(|j|index.get(&j).copied().unwrap_or(i))
+        }).collect();
+        for _ in 0..48 {
+            for (dst,&[a,b,c,d]) in next.iter_mut().zip(&neighbors){
+                *dst=(colors[a]+colors[b]+colors[c]+colors[d])*0.25;
+            }
+            std::mem::swap(&mut colors,&mut next);
+        }
+        for (&(dst,_),color) in patch.iter().zip(colors) {
+            rgba[4*dst..4*dst+3].copy_from_slice(&color.round().to_array().map(|x|x as u8));
+            rgba[4*dst+3]=255;
+        }
+        soften_ankle_join(rgba,dims,edges);
+        true
+    }
     pub fn normalize_light(&mut self,basis:Mat4,center:Vec3,scale:f32){
         if let Some(l)=&mut self.light{
             if matches!(l.space,LightSpace::World) && !l.normalized{

@@ -67,6 +67,10 @@ struct Skin {
     inverse: Vec<Mat4>,
 }
 struct Primitive {
+    hardware_candidate:bool,
+    passive_alpha_test: bool,
+    opaque_backing: bool,
+    synthetic_inner: bool,
     grip_passthrough: bool,
     lighting: Arc<[super::material::Sample]>,
     normals: Arc<[Vec3]>,
@@ -92,6 +96,32 @@ struct Primitive {
     texture: Option<usize>,
     uv: Vec<Pos2>,
 }
+#[path = "shoe_hardware.rs"]
+mod shoe_hardware;
+#[path = "foot_support.rs"]
+mod foot_support;
+#[path = "heel_pose.rs"]
+mod heel_pose;
+fn stocking_inset(separation: Vec3, foot_weight: f32) -> Vec3 {
+    // Smoothly restore the authored outline at the ankle, with full
+    // correction once the foot chain has the majority of the weight.
+    let t = (foot_weight * 2.).clamp(0., 1.);
+    separation * (t * t * (3. - 2. * t))
+}
+
+#[test]
+fn stocking_inset_keeps_the_layer_gap_and_foot_outline() {
+    let gap = Vec3::X * 0.0012;
+    let foot = Vec3::new(0.012, 0.1, 0.02);
+    for (weight, fraction) in [(0., 0.), (0.25, 0.5), (0.5, 1.), (1., 1.)] {
+        let shift = stocking_inset(gap, weight);
+        let surface = foot + gap - shift;
+        let lining = foot - shift;
+        assert!((surface - lining - gap).length() < 1e-7);
+        assert!((surface - foot - gap * (1. - fraction)).length() < 1e-7);
+    }
+}
+
 impl Primitive {
     fn joint_weights(&self, vi: usize) -> impl Iterator<Item = (u16, f32)> + '_ {
         std::iter::once(&self.influences[vi])
@@ -214,6 +244,9 @@ pub struct Rig {
     chains: Vec<super::skirt::Chain>,
     /// Preserved original author bone chains (VRM springBone / rig-dynamics `original`).
     original_chains: Vec<super::skirt::Chain>,
+    pub(super) wear_images:super::wardrobe_interaction::ShoeTextures,
+    pub(super) wear:super::wardrobe_interaction::Runtime,
+    heel_pose:Option<heel_pose::Pair>,
     garment_fit: garment_fit::GarmentFit,
     panel_edges: std::collections::HashMap<usize, garment_fit::PanelEdges>,
     /// The package's authored motions by name, and the one being played with its time in seconds.
@@ -2226,6 +2259,9 @@ impl Rig {
                     tags.role = Role::Hair;
                 } else if tags.role == Role::Plain && infer_stockings_role(mat.name(), mesh.name()) {
                     tags.role = Role::Stockings;
+                } else if tags.role == Role::Plain && [mat.name(),mesh.name(),n.name()].into_iter().flatten()
+                    .any(super::wardrobe_interaction::footwear_name) {
+                    tags.role=Role::Footwear;
                 }
                 if tags.role == Role::Skirt && mesh.name().is_some_and(|name| {
                     let name = name.to_ascii_lowercase();
@@ -2498,6 +2534,14 @@ impl Rig {
                         || (tags.role == Role::Plain && infer_skin_hint(mat.name(), mesh.name())),
                 );
                 parts.push(Primitive {
+                    hardware_candidate: shoe_hardware::allowed_material(mat.name(),pbr.base_color_factor(),pbr.base_color_texture().is_some()),
+                    synthetic_inner:false,
+                    passive_alpha_test: mat.alpha_mode()==gltf::material::AlphaMode::Mask && pbr.base_color_factor()[3]>=0.999,
+                    opaque_backing: alpha==255 && match mat.alpha_mode(){
+                        gltf::material::AlphaMode::Opaque=>true,
+                        gltf::material::AlphaMode::Mask=>texture.is_none_or(|t|textures[t].coverage.is_none()),
+                        gltf::material::AlphaMode::Blend=>false,
+                    },
                     grip_passthrough: n.name().is_some_and(|name| {
                         let lo = name.to_ascii_lowercase();
                         lo.contains("bow") || lo.contains("ribbon")
@@ -2533,11 +2577,12 @@ impl Rig {
                 });
             }
         }
+        let mut stocking_pairs = Vec::new();
         if fragments {
             // If a VRM/GLB has a `Role::Stockings` leg mesh with NO underlying `Role::Skin` leg mesh
             // (e.g. Miyabi.vrm where the author deleted the inner leg geometry), synthesize a real
             // stationary inner `Role::Skin` primitive using the model's actual skin material/shader
-            // and offset the outer nylon shell outward by 1.2 mm so ONLY the nylon stretches & tears.
+            // and separate the nylon shell from it by 1.2 mm so only the nylon stretches and tears.
             let mut synthesized: Vec<(Primitive, super::surface_gl::Material)> = Vec::new();
             let mut next_vg = parts.iter().map(|p| p.vertex_group).max().map_or(0, |m| m + 1);
             let skin_donor = parts
@@ -2606,6 +2651,8 @@ impl Rig {
                         (sampled_skin[2].clamp(0., 1.) * 255.).round() as u8,
                     );
                     let inner_part = Primitive {
+                        hardware_candidate:false,
+                        synthetic_inner:true,passive_alpha_test:false,opaque_backing:false,
                         grip_passthrough: false,
                         lighting: Arc::default(),
                         normals: parts[pi].normals.clone(),
@@ -2652,6 +2699,7 @@ impl Rig {
                             next_vg += 1;
                         }
                     }
+                    stocking_pairs.push((pi, parts.len() + synthesized.len()));
                     synthesized.push((inner_part, inner_mat));
                 }
             }
@@ -2802,6 +2850,33 @@ impl Rig {
                         break;
                     }
                 }
+            }
+        }
+        // A tight shoe is fitted to the authored stocking surface. On the
+        // foot, put the synthetic separation inside the stocking instead of
+        // inflating it through the shoe. Keep the two layers equally spaced.
+        if !stocking_pairs.is_empty() && parts.iter().any(|p| p.tags.role == Role::Footwear) {
+            let foot_nodes = ["leftFoot", "rightFoot", "leftToes", "rightToes"]
+                .iter().filter_map(|name| bones.get(*name).copied()).collect::<Vec<_>>();
+            for (outer, inner) in stocking_pairs {
+                let (before, after) = parts.split_at_mut(inner);
+                let shell = &mut before[outer];
+                let lining = &mut after[0];
+                let Some(skin) = shell.skin.map(|i| &skins[i]) else { continue };
+                if shell.normals.len() != shell.positions.len() || foot_nodes.is_empty() { continue; }
+                let mut surface = shell.positions.to_vec();
+                let mut backing = lining.positions.to_vec();
+                for (i, (s, b)) in surface.iter_mut().zip(&mut backing).enumerate() {
+                    let weight = shell.joint_weights(i).filter_map(|(slot, w)| {
+                        let j = skin.joints.get(slot as usize)?;
+                        foot_nodes.contains(j).then_some(w)
+                    }).sum::<f32>();
+                    let shift = stocking_inset(*s - *b, weight);
+                    *s -= shift;
+                    *b -= shift;
+                }
+                shell.positions = surface.into();
+                lining.positions = backing.into();
             }
         }
         let mut hit_nodes = vec![None; rest.len()];
@@ -3151,7 +3226,9 @@ impl Rig {
         .collect();
         if !leg_nodes.is_empty() {
             for part in &mut parts {
-                if part.tags.role != Role::Plain {
+                // Footwear was a plain leg mesh before detachable shoes. Keep
+                // the same skin-weight test and collision order as main.
+                if !matches!(part.tags.role, Role::Plain | Role::Footwear) {
                     continue;
                 }
                 let Some(s) = part.skin else { continue };
@@ -3243,6 +3320,9 @@ impl Rig {
             fabrics: Default::default(),
             chains: Vec::new(),
             original_chains: Vec::new(),
+            wear_images:Default::default(),
+            heel_pose:None,
+            wear:Default::default(),
             garment_fit: Default::default(),
             panel_edges: Default::default(),
             acts: Default::default(),
@@ -4453,6 +4533,7 @@ impl Rig {
             }
         }
         rig.bound = true;
+        rig.bind_footwear(&neutral,&part_skin_hints);
         rig.garment_fit = rig.build_garment_fit(
             &neutral,
             &node_names,
@@ -4463,6 +4544,210 @@ impl Rig {
         Ok(rig)
     }
 
+    fn bind_footwear(&mut self,world:&[Mat4],skin_hints:&[bool]){
+        use super::wardrobe_interaction::Kind;
+        let bone=|name:&str|self.bones.get(name).map(|&i|(world[i].w_axis.truncate()-self.center)*self.scale);
+        let Some(hip)=bone("hips") else {return;};
+        let [Some(lf),Some(rf),Some(lk),Some(rk)]=[bone("leftFoot"),bone("rightFoot"),bone("leftLowerLeg"),bone("rightLowerLeg")] else{return;};
+        let feet=[lf,rf];let knees=[lk,rk];let toes=[bone("leftToes"),bone("rightToes")];
+        let palettes=self.skins.iter().map(|s|s.joints.iter().zip(&s.inverse).map(|(&j,&m)|world[j]*m).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let mut inner=Vec::new();
+        // Keep a spatial index of actual opaque triangles, separately from coarse
+        // samples used by footwear. Material names and vertices at five heights
+        // alone cannot establish that the back or either side of the cloth is covered.
+        for (i,p) in self.parts.iter().enumerate(){
+            let fixed_stocking=p.tags.role==Role::Stockings && p.opaque_backing;
+            if p.synthetic_inner || p.tags.role==Role::Footwear ||
+                (p.tags.role==Role::Stockings && !fixed_stocking) ||
+                !(fixed_stocking || p.tags.role==Role::Skin || p.skin_material_rank>0 || skin_hints.get(i).copied().unwrap_or(false)
+                && p.tags.role==Role::Plain){continue;}
+            let points=self.posed_part(p,&self.weights,&palettes,world).0;
+            let mut used=std::collections::HashSet::new();
+            let mut sides=[Vec::<Vec3>::new(),Vec::<Vec3>::new()];
+            for &v in &p.indices{
+                if !used.insert(v){continue;}
+                let Some(&v)=points.get(v as usize) else {continue;};
+                if v.y>hip.y-0.1*self.scale || !v.is_finite(){continue;}
+                let side=if (v.x-lf.x).abs()<=(v.x-rf.x).abs(){0}else{1};
+                sides[side].push(v);
+            }
+            if sides.iter().any(|v|!v.is_empty()){inner.push((i,fixed_stocking,&p.tags,sides));}
+        }
+        let covers=|backing:&Option<Vec<String>>,shell:&Option<Vec<String>>|match (backing,shell){
+            (None,_)=>true,(Some(_),None)=>false,
+            (Some(b),Some(s))=>s.iter().all(|v|b.contains(v)),
+        };
+
+        let mut foot_patches=std::collections::BTreeMap::new();
+        let mut selected=std::collections::BTreeSet::new();
+        let mut support_cache = std::collections::HashMap::new();
+        let mut slots=vec![None;self.parts.len()];
+        let mut shoe_sides=vec![vec![];self.parts.len()];
+        let kind=Kind::Footwear;
+        for (i,p) in self.parts.iter().enumerate(){
+            if p.tags.role!=Role::Footwear {continue;}
+            if p.indices.len()<3 || p.skin_material_rank>0 {continue;}
+            let points=self.posed_part(p,&self.weights,&palettes,world).0;
+            let mut backing_parts=[None;2];
+            let mut used=[false;2];let mut low=[f32::INFINITY;2];let mut high=[f32::NEG_INFINITY;2];
+            let mut valid=true;
+            for &v in &p.indices {
+                let Some(&q)=points.get(v as usize)else{valid=false;break;};
+                if !q.is_finite() || q.y>hip.y-0.14*self.scale {valid=false;break;}
+                let side=if (q.x-lf.x).abs()<=(q.x-rf.x).abs(){0}else{1};
+                let max_height=if kind==Kind::Footwear{knees[side].y+0.015*self.scale}else{hip.y-0.14*self.scale};
+                if q.y>max_height || q.distance(feet[side])>1.10*self.scale {valid=false;break;}
+                used[side]=true;low[side]=low[side].min(q.y);high[side]=high[side].max(q.y);
+            }
+            if !valid||!used.into_iter().any(|b|b){continue;}
+            // A substrate must supply real, independently visible geometry at
+            // both ends of the garment, not merely a distant skin material.
+            for s in 0..2{
+                if !used[s]{continue;}
+                let tolerance=0.10*self.scale;
+                let mut unique=std::collections::HashSet::new();
+                // Only an underlayer whose outfit/hairstyle visibility covers
+                // the removable shell's visibility can satisfy this test.
+                let substrate=inner.iter().filter(|(_,_,tags,_)|{
+                        covers(&tags.outfits,&p.tags.outfits)
+                        &&covers(&tags.hairstyles,&p.tags.hairstyles)
+                    })
+                    .flat_map(|(_,_,_,sides)|sides[s].iter().copied())
+                    .filter(|v|unique.insert((*v*10_000.).round().as_ivec3()))
+                    .collect::<Vec<_>>();
+                let near=|y:f32|substrate.iter().filter(|v|(v.y-y).abs()<tolerance
+                    && (v.x-feet[s].x).abs()<0.20*self.scale).take(6).count()>=6;
+                let start=if kind==Kind::Footwear{feet[s].y}else{low[s]};
+                let ends = near(start) && near(high[s]);
+                if kind==Kind::Footwear{
+                    let foot=feet[s];
+                    // Require actual geometry down near the shoe sole, not a
+                    // lower-leg tube ending just below the ankle joint.
+                    let sole_limit=(foot.y-0.015*self.scale).min(low[s]+0.045*self.scale);
+                    let sole=substrate.iter().filter(|v|v.y<sole_limit
+                        && (v.x-foot.x).abs()<0.15*self.scale).count()>=4;
+                    // In addition to a sole below the ankle, check forward
+                    // extent near the toe. A shin truncated at its ankle must
+                    // never be mistaken for a complete covered foot.
+                    let toe=toes[s].unwrap_or(foot+Vec3::Z*(0.08*self.scale));
+                    let horizontal=Vec3::new(toe.x-foot.x,0.,toe.z-foot.z);
+                    let forward=horizontal.normalize_or_zero();
+                    let toe_extent=horizontal.length().clamp(0.06*self.scale,0.22*self.scale);
+                    let forward_ok=forward.length_squared()>0. && substrate.iter().filter(|v|
+                        (v.y-foot.y).abs()<0.10*self.scale && (v.x-foot.x).abs()<0.15*self.scale
+                        && (**v-foot).dot(forward)>toe_extent*0.80).count()>=4;
+                    if !(ends && sole && forward_ok) {
+                        // Thick soles and merged clothing materials need independent evidence:
+                        // a closed, visible foot surface, weighted to this leg and reaching the toes.
+                        let supported = self.parts.iter().enumerate().any(|(idx, backing)| {
+                            if idx == i || backing.synthetic_inner || backing.hardware_candidate
+                                || matches!(backing.tags.role, Role::Footwear | Role::Hair)
+                                || slots[idx].is_some() || backing.color.a() != 255
+                                || !covers(&backing.tags.outfits,&p.tags.outfits)
+                                || !covers(&backing.tags.hairstyles,&p.tags.hairstyles) { return false; }
+
+                            let top = support_cache.entry((idx,s)).or_insert_with(|| {
+                                let leg = self.bones.get(["leftLowerLeg","rightLowerLeg"][s])?;
+                                let toe = toes[s].or_else(|| {
+                                    let ankle = *self.bones.get(["leftFoot","rightFoot"][s])?;
+                                    let joint = heel_pose::inferred_toe(self,world,ankle,&[idx])?;
+                                    Some(self.scaled(world[joint].w_axis.truncate()))
+                                })?;
+                                let skin = self.skins.get(backing.skin?)?;
+                                let owned = skin.joints.iter().map(|&j| {
+                                    let mut node=Some(j);
+                                    while let Some(n)=node {
+                                        if n==*leg {return true;}
+                                        node=self.parents[n];
+                                    }
+                                    false
+                                }).collect::<Vec<_>>();
+                                let weighted = |v:usize| backing.influences.get(v).is_some() &&
+                                    backing.joint_weights(v).filter(|(j,_)|owned.get(*j as usize)==Some(&true))
+                                        .map(|(_,w)|w).sum::<f32>() >= 0.65;
+                                if !backing.indices.iter().any(|&v|weighted(v as usize)) { return None; }
+                                let points=self.posed_part(backing,&self.weights,&palettes,world).0;
+                                let mask=backing.texture.and_then(|t|self.coverage(t));
+                                if !backing.opaque_backing && mask.is_none() {return None;}
+                                let mut triangles=Vec::new();
+                                let top=foot_support::closed_top(&points,&backing.indices,foot,toe,self.scale,weighted,|ids|{
+                                    if mask.is_some() && ids.iter().any(|&v|points[v].y<foot.y+0.01*self.scale) {
+                                        if ids.iter().any(|&v|v>=backing.uv.len()){return false;}
+                                        triangles.push(ids.map(|v|backing.uv[v]));
+                                    }
+                                    true
+                                })?;
+                                if let Some(mask)=mask {
+                                    if !backing.passive_alpha_test {return None;}
+                                    let tex=backing.texture?;
+                                    let dims=self.textures[tex].size;
+                                    let (alpha,threshold)=mask.alpha_mask()?;
+                                    let patch=foot_support::patch(dims,alpha,threshold,&triangles)?;
+                                    if !patch.is_empty() {
+                                        let image=self.fragments.as_ref()?.foot_image(idx)?;
+                                        let edges=foot_support::ankle_edges(&points,&backing.indices,&backing.uv,foot,self.scale);
+                                        foot_patches.insert((idx,s),(tex,image,patch,edges));
+                                    }
+                                }
+                                Some(top)
+                            });
+                            if top.is_some_and(|y| y >= high[s]-tolerance) {
+                                backing_parts[s]=Some((idx,s));true
+                            } else {false}
+                        });
+                        if !supported {valid=false;break;}
+                    }
+                }
+            }
+            if valid && kind==Kind::Footwear {
+                // Trust the actual humanoid palette over a centre-line guess for laces/buckles.
+                let side_weights=p.skin.and_then(|s|self.skins.get(s)).map(|skin|{
+                    let roots=[self.bones.get("leftLowerLeg"),self.bones.get("rightLowerLeg")];
+                    let joint_sides:Vec<_>=skin.joints.iter().map(|&j|{
+                        let mut node=Some(j);while let Some(n)=node{
+                            if let Some(side)=roots.iter().position(|&b|b==Some(&n)){return Some(side);}
+                            node=self.parents[n];
+                        } None
+                    }).collect();
+                    (0..points.len()).map(|i|{
+                        let mut sum=[0.;2];let mut total=0.;
+                        for (js,ws) in p.influences.get(i).into_iter().chain(p.extra_influences.get(i)) {
+                            for (j,w) in js.iter().zip(ws){if *w>0. && w.is_finite(){
+                                total+=*w;if let Some(Some(s))=joint_sides.get(*j as usize){sum[*s]+=*w;}
+                            }}
+                        }
+                        if total>1e-6{[sum[0]/total,sum[1]/total]}else{[0.;2]}
+                    }).collect::<Vec<_>>()
+                }).unwrap_or_default();
+                if let Some(sides)=super::wardrobe_interaction::split_shoe(&points,&p.indices,feet,&side_weights){shoe_sides[i]=sides;} else{valid=false;}
+            }
+            if valid{
+                selected.extend(backing_parts.into_iter().flatten());
+                slots[i]=Some(kind);
+            }
+        }
+        for &key in &selected {
+            if let Some((tex,image,patch,edges))=foot_patches.remove(&key) {
+                let t=&mut self.textures[tex];
+                if self.fragments.as_ref().is_some_and(|a|a.fill_foot_texels(image,t.size,&patch,&edges)) {
+                    if let Some(mask)=&mut t.coverage {mask.cover_texels(&patch);}
+                    #[cfg(test)]
+                    eprintln!("foot support {key:?}: filled {} masked texels",patch.len());
+                }
+            }
+        }
+        shoe_hardware::bind(self,world,&palettes,feet,&slots,&mut shoe_sides,skin_hints);
+        self.wear.bind(slots);self.wear.bind_shoe_sides(shoe_sides);
+        self.heel_pose = heel_pose::Pair::bind(self,world,skin_hints,&selected);
+
+    }
+
+    pub(super) fn wearable_status(&self,state:&Companion,kind:super::wardrobe_interaction::Kind)->(usize,usize){
+        
+        let role=Role::Footwear;
+        self.parts.iter().enumerate().filter(|(_,p)|p.tags.role==role&&p.tags.visible(state))
+            .fold((0,0),|(found,bound),(i,_)|(found+1,bound+usize::from(self.wear.kind(i)==Some(kind))))
+    }
     fn build_garment_fit(
         &self,
         neutral: &[Mat4],
@@ -4897,6 +5182,16 @@ impl Rig {
     }
 
     pub fn upload(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let shoe_parts=(0..self.parts.len()).filter(|&i| self.wear.has_shoe_part(i) || self.wear.kind(i)==Some(super::wardrobe_interaction::Kind::Footwear)).collect::<Vec<_>>();
+        if let Some(owner)=&self.fragments {self.wear_images.paint=super::surface_gl::prop_paint::PropPaint::prepare(owner,&shoe_parts);}
+        let shoe_tex=shoe_parts.iter().filter_map(|&i|self.parts[i].texture).collect::<std::collections::HashSet<_>>();
+        for &idx in &shoe_tex{
+            if let Some(t)=self.textures.get(idx){
+                if let Some(image)=t.pixels.as_ref(){
+                    self.wear_images.base.insert(idx,super::wardrobe_interaction::SpriteTexture::new(image,t.options.wrap_mode,t.wrap_t));
+                }
+            }
+        }
         if self.fragments.is_some() {
             return Ok(());
         }
@@ -4994,12 +5289,13 @@ impl Rig {
             .collect::<std::collections::BTreeMap<_, _>>();
         Ok(serde_json::json!({
             "name":self.name.as_deref().or_else(||path.file_stem().and_then(|v|v.to_str())),
+            "heel_calibration":self.heel_pose.as_ref().map(|v|v.report()),
             "vrm_version":self.version,"triangles":pose.faces.len(),"primitives":self.parts.len(),"nodes":self.rest.len(),"skins":self.skins.len(),
             "unique_positions":self.unique_positions,"unique_morph_positions":self.unique_morph_positions,
             "textures":self.textures.len(),"texture_pixels":self.textures.iter().filter_map(|t|t.pixels.as_ref()).map(|p|p.pixels.len()).sum::<usize>(),
             "morph_channels":self.weights.iter().map(Vec::len).sum::<usize>(),"clips":self.clips.iter().map(|c|&c.name).collect::<Vec<_>>(),
             "humanoid":bones,"clip":clip,"time_ms":ms,"anchors":anchors,"bounds":[lo.to_array(),hi.to_array()],
-            "bindings":self.parts.iter().map(|p|serde_json::json!({"role":format!("{:?}",p.tags.role),"handles":p.cloth.targets().count(),"outfits":p.tags.outfits,"hairstyles":p.tags.hairstyles,"visible":p.tags.visible(state)})).collect::<Vec<_>>(),
+            "bindings":self.parts.iter().enumerate().map(|(i,p)|serde_json::json!({"removable_footwear":self.wear.has_shoe_part(i),"shoe_sides":([0,1].map(|side|self.wear.side_present(i,side))),"nylon_pull":p.nylon.is_some(),"role":format!("{:?}",p.tags.role),"handles":p.cloth.targets().count(),"outfits":p.tags.outfits,"hairstyles":p.tags.hairstyles,"visible":p.tags.visible(state)})).collect::<Vec<_>>(),
             "expressions":self.expressions.iter().map(|(n,exp)|serde_json::json!({"node":n,"channels":exp.iter().map(|e|(&e.name,&e.channels)).collect::<std::collections::BTreeMap<_,_>>()})).collect::<Vec<_>>(),
             "resting_pose":if self.standing{"standing"}else{"authored"},
             "censor_anchors":pose.censor.map(|a|a.map(|p|p.to_array())),
@@ -5958,6 +6254,29 @@ impl Rig {
                 accumulate_arkit_into_vrm(&scaled_face, &mut vrm_channels);
             }
         }
+        let standing_shoes = motion.is_none() && clip.is_none() && self.act.is_none()
+            && self.knock_time.is_none() && state.activity()!=Activity::Dance && state.avatar_swap_time.is_none();
+        let mut shoe_gesture_delta=[(Vec3::ZERO,Vec3::ZERO);2];
+        if standing_shoes {
+            let support=(1.-state.ledge_seat_blend).clamp(0.,1.)*(1.-state.torso_hold).clamp(0.,1.);
+            if let Some(heels)=&self.heel_pose{heels.apply(self,state,&mut local,&mut world,&mut weights,support);}
+            let step=state.step_depth();
+            let free=state.activity()==Activity::Idle && state.effect().is_none() && task_frame.is_none()
+                && state.contact.is_none() && reach.is_none() && !grab.as_deref().is_some_and(|g|g.active())
+                && !state.ledge_seated && support>0.999 && !turn.active() && warmup_active.is_none()
+                && !(step>0.001 && step<0.999);
+            let lifts=[0,1].map(|s|self.wear.pose.lift(s));
+            if free && lifts.iter().any(|w|*w>=0.0001) {
+                let before=self.foot_segments(&world);
+                for (side,w) in lifts.into_iter().enumerate(){heel_pose::lift(self,&mut local,&mut world,side,w);}
+                let after=self.foot_segments(&world);
+                for side in 0..2{
+                    if let (Some((a,t,_)),Some((a1,t1,_)))=(before[side],after[side]){
+                        shoe_gesture_delta[side]=(a1-a,t1-t);
+                    }
+                }
+            }
+        }
         self.step(&mut local, &mut world, state);
         let mut reported_gaze = Vec3::ZERO;
         let mut can = None;
@@ -6659,6 +6978,10 @@ impl Rig {
             }
         }
         model.feet = self.foot_segments(&world);
+        // Keep aiming under a stationary mouse stable as the selected knee rises.
+        // Avatar/root motion and measured heel stance still propagate to both targets.
+        model.feet_ungestured=[0,1].map(|i|model.feet[i].map(|(a,t,l)|
+            (a-shoe_gesture_delta[i].0,t-shoe_gesture_delta[i].1,l)));
         model.launch_window = launch_window;
         model.notebook = notebook.and_then(|n| n.attach(self, &world));
         model.metre = self.scale;
@@ -6938,13 +7261,13 @@ impl Rig {
             None
         };
         let nylon_contact = if let Some(active_leg) = active_nylon {
-            let obstacles = self.parts.iter().filter(|p| {
+            let obstacles = self.parts.iter().enumerate().filter(|(_, p)| {
                 visible(p) && (p.tags.role == Role::Skin || p.nylon_obstacle)
             });
-            let mut faces = Vec::with_capacity(obstacles.clone().map(|p| p.indices.len() / 3).sum());
-            for part in obstacles {
+            let mut faces = Vec::with_capacity(obstacles.clone().map(|(_, p)| p.indices.len() / 3).sum());
+            for (part_index, part) in obstacles {
                 let (points, _, _) = groups[part.vertex_group].get_or_insert_with(|| pose_group(part));
-                faces.extend(part.indices.chunks_exact(3).map(|t| {
+                faces.extend(self.wear.attached_faces(part_index, &part.indices).map(|(_, t, _)| {
                     let [i0, i1, i2] = [t[0] as usize, t[1] as usize, t[2] as usize];
                     let other_leg = active_leg.is_some_and(|(mid_x, side_dir, sign)| {
                         let rest_c = (part.positions[i0] + part.positions[i1] + part.positions[i2]) / 3.0;
@@ -7002,7 +7325,7 @@ impl Rig {
         #[cfg(ani_dx12)]
         let mut retain=gpu_frame.as_ref().is_some_and(|gpu|model.run_owner.as_ptr()==Arc::as_ptr(&gpu.owner));
         #[cfg(ani_dx12)]
-        let mut cache=gpu_frame.is_some() && self.fragments.is_some() && !state.stockings_damaged()
+        let mut cache=!self.wear.any_off() && gpu_frame.is_some() && self.fragments.is_some() && !state.stockings_damaged()
             && std::env::var_os("ANI_NO_FACE_CACHE").is_none();
         #[cfg(ani_dx12)]
         if let Some(gpu)=&gpu_frame{model.run_owner=Arc::downgrade(&gpu.owner);}
@@ -7128,9 +7451,17 @@ impl Rig {
             };
             let garment_deformed = fitted_garment.is_some() || panel.is_some();
             let points: &[Vec3] = fitted_garment.as_deref().unwrap_or(fabric_points);
+            let fitting=[0,1].map(|i|self.wear.shoe_off(i) && self.wear.pose.equip_preview(i));
+            if self.wear.has_shoe_part(part_index) && fitting!=[false,false] {
+                for (fi,t) in part.indices.chunks_exact(3).enumerate(){
+                    if let Some(side)=self.wear.shoe_side(part_index,fi).filter(|s|fitting[*s]){
+                        model.equip_shell[side].extend([points[t[0] as usize],points[t[1] as usize],points[t[2] as usize]]);
+                    }
+                }
+            }
             #[cfg(ani_dx12)]
             if let Some(gpu)=&mut gpu_frame{
-                gpu.eligible[part_index]=nylon.as_deref().is_none_or(|n|!n.active())
+                gpu.eligible[part_index]=!(self.wear.any_off() && self.wear.has_shoe_part(part_index)) && nylon.as_deref().is_none_or(|n|!n.active())
                     &&!gpu.owner.parts[part_index].ids.is_empty();
             }
             if let Some(book) = model.notebook.as_mut() {
@@ -7357,7 +7688,7 @@ impl Rig {
                 model.surfaces.truncate(first_face);
                 model.fragment_faces.truncate(first_face);
             }
-            for (fi, t) in part.indices.chunks_exact(3).enumerate() {
+            for (fi, t, shoe_side) in self.wear.attached_faces(part_index, &part.indices) {
                 let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
                 let target = if targets[a] == targets[b] || targets[a] == targets[c] {
                     targets[a]
@@ -7575,6 +7906,10 @@ impl Rig {
                     if !retain {model
                         .indexed
                         .push(start.filter(|_| !split).map_or([u32::MAX; 3], |s| [s + t[0], s + t[1], s + t[2]]));}
+                    if let Some(side)=shoe_side {
+                        model.shoe_sides.insert(model.faces.len(),side);
+                        model.wearable_faces.insert(model.faces.len(),super::wardrobe_interaction::Kind::Footwear);
+                    }
                     model.faces.push(Face {
                         vertices,
                         color: face_color,
@@ -8000,6 +8335,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shoe_gesture_neutral_mannequin_is_unilateral_and_yields_to_grab_and_seat(){
+        // This fixture supplies neutral humanoid bones, not a high-heel calibration or an avatar.
+        let mut r=articulated();
+
+        let mut s=Companion::default();
+        let base=metrics(&r,&s,None,None);
+        let at=|v:&Value,n:&str|vec(&v["bones"][n]["position"]);
+        r.wear.pose.tick([true,false],0.14);
+        let pulse=metrics(&r,&s,None,None);
+        let thigh="leftUpperLeg";let knee="leftLowerLeg";let ankle="leftFoot";
+        assert!(at(&pulse,ankle).y-at(&base,ankle).y>0.02);
+        assert!(at(&pulse,knee).distance(at(&base,knee))>0.02);
+        for n in ["rightFoot","rightLowerLeg","hips"]{assert!(at(&pulse,n).distance(at(&base,n))<1e-5);}
+        for (i,j) in [(thigh,knee),(knee,ankle)]{assert!((at(&base,i).distance(at(&base,j))-at(&pulse,i).distance(at(&pulse,j))).abs()<1e-4);}
+        // Pose ownership: no added lift during pointer IK or seated support.
+        let goal=Some((Target::LeftFoot,at(&base,ankle)+Vec3::new(0.08,0.12,0.04)));
+        let grab=metrics(&r,&s,goal,None);
+        s.ledge_seated=true;s.advance(740);
+        let seated=metrics(&r,&s,None,None);
+        r.wear.pose=Default::default();
+        let seated_ctl=metrics(&r,&s,None,None);
+        let grab_ctl=metrics(&r,&Companion::default(),goal,None);
+        for n in [thigh,knee,ankle,"rightFoot"]{assert!(at(&grab,n).distance(at(&grab_ctl,n))<1e-5);assert!(at(&seated,n).distance(at(&seated_ctl,n))<1e-5);}
+    }
+
+    #[test]
+    fn tryon_preview_neutral_aim_stationary_opposite_leg_and_grab_unchanged(){
+        let mut r=articulated();
+        let state=Companion::default();
+        r.wear.pose.tick([true,true],2.);
+        let rest=r.evaluate(None,&state,None,None,None);
+        r.wear.pose.set_equip_preview(1,true);
+        for _ in 0..18{r.wear.pose.tick([true,true],1./60.);}
+        let live=r.evaluate(None,&state,None,None,None);
+        let (a,t,len)=rest.feet[1].unwrap();
+        let (moving,_,_)=live.feet[1].unwrap();
+        let (still,still_toes,_)=live.feet_ungestured[1].unwrap();
+        let dy=(moving.y-a.y)/len;
+        assert!(dy>0.020 && dy<0.050,"gentle lift, not removal kick: {dy}");
+        assert!(still.distance(a)<0.00015 && still_toes.distance(t)<0.00015,
+            "lifting the leg moved the mouse's entrance/exit zone");
+        assert!(live.feet[0].unwrap().0.distance(rest.feet[0].unwrap().0)<0.0001);
+        let goal=Some((Target::RightFoot,Vec3::new(0.10,0.25,0.04)));
+        let grab=r.evaluate(None,&state,goal,None,None);
+        let mut seated=Companion::default();seated.ledge_seated=true;seated.advance(740);
+        let sitting=r.evaluate(None,&seated,None,None,None);
+        r.wear.pose.set_equip_preview(1,false);r.wear.pose.tick([true,true],2.);
+        let grab_ctl=r.evaluate(None,&state,goal,None,None);
+        let seat_ctl=r.evaluate(None,&seated,None,None,None);
+        for side in 0..2 {
+            assert!(grab.feet[side].unwrap().0.distance(grab_ctl.feet[side].unwrap().0)<0.0001);
+            assert!(sitting.feet[side].unwrap().0.distance(seat_ctl.feet[side].unwrap().0)<0.0001);
+        }
+    }
     #[test]
     fn procedural_ledge_seat_bends_and_releases_the_humanoid() {
         check_ledge_rigs(|rig| {
