@@ -230,10 +230,17 @@ fn exact_deferred_app_native_rgba(){run(true);}
 // projection gate. Only the R35 source flag differs; CPU rows/hits/masks
 // demanded AFTER the no-array paint must still match this same pose.
 fn run_lazy_source(native:bool){run_lazy_source_sequence(native,false,false);}
+
+#[test]
+#[ignore="explicit local fixture with eager fallback only"]
+fn exact_eager_fallback_cpu(){run_source_check(false,false,false,false);}
 // The existing exact R36 source oracle now also has a ledge-only sequence.
 // This compares R36 vs R38 with ordinary lazy source enabled in BOTH arms.
 // The native arm moves only its own never-visible test HWND, no system cursor.
 fn run_lazy_source_sequence(native:bool,seated_case:bool,full_only_case:bool){
+    run_source_check(native,seated_case,full_only_case,true);
+}
+fn run_source_check(native:bool,seated_case:bool,full_only_case:bool,expect_lazy:bool){
     use super::super::scene::lazy_source as source;
     struct ResetSource;
     impl Drop for ResetSource{fn drop(&mut self){source::test_enable(None);source::test_seated(None);source::test_full_seated(None);}}
@@ -404,15 +411,22 @@ fn run_lazy_source_sequence(native:bool,seated_case:bool,full_only_case:bool){
         exact+=1;state.advance(if seated_case{80}else{16});
     }
     assert_eq!(exact,frames);assert_eq!(masks,frames/4);assert_eq!(lazy,forced);
+    if expect_lazy {
+        assert!(lazy>0 && warm>0,"no lazy source skip observed; use an eligible fixture or exact_eager_fallback_cpu");
+    } else {
+        assert_eq!(lazy,0,"expected an eager-only fixture");
+    }
     if std::env::var("ANI_EXPECT_LAZY_SOURCE").as_deref()==Ok("1"){assert!(warm>=8,"expected actual warm source skip");}
     if seated_case{
         assert!(support_frames>8&&entering>0&&exiting>0&&pointer_fallback>0);
+        assert!(stationary_warm+moving_warm>0,"no seated lazy frame observed");
         if std::env::var("ANI_EXPECT_LAZY_SEAT").as_deref()==Ok("1"){
             assert!(stationary_warm>=4&&moving_warm>=4,"expected current-pose ledge lazy source skip in stationary and moving phases");
         }
         println!("R38_SEAT_PARITY native={native} support_frames={support_frames} stationary_warm={stationary_warm} moving_warm={moving_warm} entering={entering} exiting={exiting} pointer_fallback={pointer_fallback}");
     }
     if full_only_case{
+        assert!(full_seat_frames>0,"no full seated copy observed");
         assert!(ordinary_ref_checks+ordinary_full_checks>0,"test did not exercise unchanged ordinary backing");
         println!("R40_FULL_SEAT_PARITY native={native} full_seat_frames={full_seat_frames} max_full_seat_bytes={full_bytes_max} ordinary_referenced_checks={ordinary_ref_checks} ordinary_full_checks={ordinary_full_checks}");
     }
