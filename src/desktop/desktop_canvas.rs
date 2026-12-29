@@ -42,6 +42,18 @@ pub(super) struct Canvas {
 
 fn base_scale(reference: Vec2) -> f32 { (reference.y * 0.42).min(reference.x * 0.94) }
 
+// Discard optional padding before shrinking the requested content.
+// Check integer pixels: rounding both axes up can exceed the area cap.
+fn bounded_client(candidate: Vec2, requested: Vec2, ppp: f32) -> Vec2 {
+    let fits = |v: Vec2| v.max_elem() <= 8192. && v.x as f64 * v.y as f64 <= 24_000_000.;
+    if fits((candidate*ppp).round()) {return candidate;}
+    let px = requested * ppp;
+    if fits(px.round()) {return requested;}
+    let (x,y) = (px.x as f64,px.y as f64);
+    let scale = (8192./x.max(y)).min((24_000_000./(x*y)).sqrt()).min(1.);
+    Vec2::new((x*scale).floor() as f32,(y*scale).floor() as f32).max(Vec2::splat(1.))/ppp
+}
+
 fn desired(reference: Vec2, extent: Vec2, zoom: f32, ppp: f32) -> Vec2 {
     // Only grow an axis if its content actually requires it. No full-monitor canvas at idle.
     let safe = extent.max(Vec2::new(0.65, 1.05));
@@ -51,7 +63,8 @@ fn desired(reference: Vec2, extent: Vec2, zoom: f32, ppp: f32) -> Vec2 {
     // Guard malformed assets and prohibit enormous transparent backbuffers.
     let px=size*ppp;
     let limit=(8192./px.max_elem()).min((24_000_000./(px.x*px.y)).sqrt()).min(1.);
-    (size*limit).max(reference)
+    let requested=(size*limit).max(reference);
+    bounded_client(requested,requested,ppp)
 }
 
 // Reserve only a few wheel notches ahead. Growing is immediate; shrinking
@@ -86,6 +99,7 @@ impl Budget {
                 self.smaller_since=None; buffered
             } else {old}
         } else {self.smaller_since=None;old};
+        let next=bounded_client(next,needed,ppp);
         self.size=Some(next);
         next
     }
@@ -158,7 +172,10 @@ impl Canvas {
         if !force&&!busy&&!limited{
             let r=self.reference_points(monitor.unwrap(),ppp);
             wanted=Some((r,self.budget.fit(r,self.extent,zoom,ppp,now)));
-            if !recent&&(resized_client(current.unwrap(),wanted.unwrap().1,r)-current.unwrap()).abs().max_elem()<=2.{return}
+            let client=current.unwrap();
+            let request=wanted.unwrap().1;
+            let target=bounded_client(resized_client(client,request,r),request,ppp);
+            if !recent && target==client {return}
         }else if !force&&!recent{return}
         let Some(before)=super::mode_input::client_origin(hwnd) else{return};
         if force || recent {
@@ -178,7 +195,7 @@ impl Canvas {
         }
         let old=[c.right-c.left,c.bottom-c.top];
         let actual=Vec2::new(old[0] as f32,old[1] as f32)/ppp;
-        let size=resized_client(actual,wanted,r)*ppp;
+        let size=bounded_client(resized_client(actual,wanted,r),wanted,ppp)*ppp;
         let new=[size.x.round() as i32,size.y.round() as i32];
         if new==old{return}
         let [x,y,width,height]=place([w.left,w.top],old,new,[w.right-w.left-old[0],w.bottom-w.top-old[1]]);
@@ -263,6 +280,21 @@ mod tests {
             assert_eq!(canvas.camera(target, end), endpoint);
             assert_eq!(endpoint.size()*end, Vec2::new(1800.,1880.));
         }
+    }
+
+    #[test]
+    fn growth_and_rounding_obey_physical_limits() {
+        for dpi in [1.,1.25,1.5,2.,3.] {
+            for px in [Vec2::new(5632.,4899.),Vec2::splat(4898.98),Vec2::new(9999.,500.)] {
+                let request = px/dpi;
+                let size = bounded_client(request,request,dpi);
+                let out = (size*dpi).round();
+                assert!(out.max_elem()<=8192. && out.x as u64*out.y as u64<=24_000_000);
+                assert_eq!(bounded_client(request,size,dpi),size);
+            }
+        }
+        let requested=Vec2::splat(2449.);
+        assert_eq!(bounded_client(Vec2::new(2816.,2449.),requested,2.),requested);
     }
 
     #[test] fn suspended_or_maximized_window_never_resizes(){
