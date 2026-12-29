@@ -290,7 +290,7 @@ mod tests {
 }
 
 #[cfg(test)]
-fn verify_correction_streams(a:&Frame,b:&Frame)->(usize,usize,usize,usize){
+pub(super) fn verify_correction_streams(a:&Frame,b:&Frame)->(usize,usize,usize,usize){
     // Compare dense and sparse exactly. Reconstruct the invariant for each
     // skipped ring from its original adjacency, not from the optimized flags.
     assert!(Arc::ptr_eq(&a.owner,&b.owner));

@@ -66,6 +66,11 @@ impl PixelDelta {
         for (i,(a,b)) in a.fingerprint.payload.iter().zip(&b.fingerprint.payload).enumerate(){
             assert_eq!(a,b,"native FFI payload digest {i} changed");
         }
+        Self::pixels(a,b)
+    }
+    fn pixels(a:&NativeSample,b:&NativeSample)->Self{
+        assert_eq!(a.rgba.len(),b.rgba.len());
+        assert_eq!(a.quads,b.quads);
         let mut d=Self::default();
         for (a,b) in a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)){
             let(mut different,mut alpha)=(false,false);
@@ -105,6 +110,67 @@ fn draw(ctx:&egui::Context,frame:&Prepared,renderer:&Arc<Renderer>,
         Some(NativeSample{rgba:read.rgba,quads:read.avatar_quads,fingerprint})
     }else{drop(output);None}
 }
+#[test]
+#[ignore="explicit local fixture, isolated DX12 process, compare dense and sparse normal rings"]
+fn native_normal_ring_parity() {
+    let path=std::env::var("ANI_LAZY_PROBE_ASSET").expect("explicit local fixture");
+    let _reset=Reset(super::super::gpu_skin::VALIDATED.load(Ordering::Relaxed));
+    let ctx=egui::Context::default();
+    let size=[512,512];
+    let rect=Rect::from_min_size(Pos2::ZERO,egui::vec2(512.,512.));
+    let mut rig=Rig::open_for_window(std::path::Path::new(&path),true).unwrap();
+    rig.upload(&ctx).unwrap();
+    let assets=rig.fragments.as_ref().unwrap();
+    let renderer=Arc::new(Renderer::new());
+    unsafe{renderer.install(assets).unwrap();}
+    let window=Hidden::new(size[0],size[1]);
+    let mut state=Companion::default();
+    let hand=Target::LeftHand;
+    let origin=rig.frame_motion(None,&state,None,None).anchor(hand).expect("humanoid hand");
+    let mut caches=[FrameCache::default(),FrameCache::default()];
+    let mut sims=[super::super::nylon::Simulator::default(),super::super::nylon::Simulator::default()];
+    let mut delta=PixelDelta::default();
+    let mut times=[Vec::new(),Vec::new()];
+    let mut skipped=0;
+    assert!(std::env::var_os("ANI_FORCE_DENSE_CORRECTIONS").is_none());
+    struct Dense;
+    impl Drop for Dense { fn drop(&mut self){std::env::remove_var("ANI_FORCE_DENSE_CORRECTIONS");} }
+    state.press(hand).unwrap();
+    for k in 0..28 {
+        let mut view=View::for_state(rect,state.distance_scale(),&state,rig.turn_pivot(&state));
+        view.add_yaw(k as f32*0.19);
+        let reach=Some((hand,origin+Vec3::new(0.07,0.16+0.005*k as f32,0.09)));
+        let sample=|p:&Prepared|draw(&ctx,p,&renderer,assets,Some(&window),view,rect,size,k as f64/60.).unwrap();
+        let [ca,cb]=&mut caches;
+        // The two arms have deliberately different correction payloads.
+        let guard=Dense;
+        std::env::set_var("ANI_FORCE_DENSE_CORRECTIONS","1");
+        let a=ca.prepare_nylon(&rig,&state,None,reach,None,view,None,Some(&mut sims[0])).0;
+        drop(guard);
+        let b=cb.prepare_nylon(&rig,&state,None,reach,None,view,None,Some(&mut sims[1])).0;
+        if k<4 {sample(a);sample(b);} else {
+            let (_,_,dense,sparse)=super::super::gpu_skin::verify_correction_streams(
+                a.model.gpu_skin.as_ref().unwrap(),b.model.gpu_skin.as_ref().unwrap());
+            skipped+=dense-sparse;
+            let mut timed=|i:usize|{
+                let start=std::time::Instant::now();
+                let result=sample(if i==0 {a} else {b});
+                times[i].push(start.elapsed().as_micros());
+                result
+            };
+            let d=PixelDelta::pixels(&timed(k%2),&timed(1-k%2));
+            assert_eq!(d.alpha,0);
+            assert!(d.max<=1,"{d:?}");
+            delta.add(d);
+        }
+        state.advance(16);
+    }
+    unsafe{renderer.clear();}
+    assert!(skipped>0);
+    for arm in &mut times {arm.sort_unstable();}
+    println!("RING_PARITY skipped={skipped} delta={delta:?} median_draw_readback_us={:?}",times.map(|t|t[t.len()/2]));
+}
+
 fn run(native:bool){
     let path=std::env::var("ANI_LAZY_PROBE_ASSET").expect("explicit local fixture");
     let _reset=Reset(super::super::gpu_skin::VALIDATED.load(Ordering::Relaxed));
