@@ -94,6 +94,13 @@ fn translate_dynamic(text: &str) -> Option<String> {
 
 fn lookup_exact(ru: &str) -> Option<&'static str> {
     Some(match ru {
+        "Скрыть ошибку загрузки" => "Dismiss load error",
+        "Пакет не позволяет выбрать указанный файл" => "The selected file is unavailable in this package",
+        "Не удалось загрузить" => "Failed to load",
+        "Модель загружена" => "Model loaded",
+        "Загрузка" => "Loading",
+        "предыдущая модель" => "previous model",
+        "наряд" => "outfit",
         // Theme picker & common theme helpers
         "Системная" => "System",
         "Графит" => "Graphite",
