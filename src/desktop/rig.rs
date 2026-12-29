@@ -7689,7 +7689,7 @@ impl Rig {
         { model.gpu_skin = gpu_frame.map(Arc::new); }
         model
     }
-    #[cfg(all(feature = "desktop", not(target_os = "android")))]
+    #[cfg(any(test, all(feature = "desktop", not(target_os = "android"))))]
     pub(super) fn stream_bones(&self) -> Vec<String> {
         let mut names = self.bones.keys().filter(|n| crate::openani::supported(n)).cloned().collect::<Vec<_>>();
         names.sort();
