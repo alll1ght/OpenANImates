@@ -3410,6 +3410,8 @@ impl App {
                                                     this.target_zoom = 1.;
                                                 }
                                                 if old_camera != (this.target_zoom, this.desktop_offset) {
+                                                    #[cfg(feature = "desktop")]
+                                                    { this.last_input_region = None; }
                                                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                                                 }
                                                 if this.ledges_available() {

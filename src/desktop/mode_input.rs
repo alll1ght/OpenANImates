@@ -98,7 +98,31 @@ fn rebase(raw: &mut RawInput, before: [i32;2], ppp_before: f32, zoom: f32, after
 
 pub(super) fn reconcile(raw: &mut RawInput, hwnd: HWND, old_client_origin: [i32;2], ppp_before: f32, zoom_factor: f32) -> bool {
     if raw.viewport_id != ViewportId::ROOT || !positive(zoom_factor) || !positive(ppp_before) { return false; }
-    measure(hwnd, ppp_before / zoom_factor).is_some_and(|s| rebase(raw, old_client_origin, ppp_before, zoom_factor, s))
+    let Some(s) = measure(hwnd, ppp_before / zoom_factor) else {return false;};
+    if !rebase(raw, old_client_origin, ppp_before, zoom_factor, s) {return false;}
+    let scale = s.native_ppp * zoom_factor;
+    if s.origin != old_client_origin || scale != ppp_before {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) } != 0 {
+            let at = (unsafe { WindowFromPoint(p) } == hwnd).then_some([p.x,p.y]);
+            refresh_pointer(raw, s, scale, at);
+        }
+    }
+    true
+}
+
+// A delayed resize can occur between mouse events. Refresh hover before
+// scroll handling, without resurrecting a departed pointer or changing clicks.
+fn refresh_pointer(raw: &mut RawInput, s: Surface, scale: f32, cursor: Option<[i32;2]>) {
+    if raw.events.iter().any(|e| matches!(e, Event::PointerMoved(_) | Event::PointerGone |
+        Event::PointerButton{..} | Event::Touch{..})) {return;}
+    let event = cursor.and_then(|[x,y]| {
+        let local = [x-s.origin[0], y-s.origin[1]];
+        ((0..s.size[0]).contains(&local[0]) && (0..s.size[1]).contains(&local[1]))
+            .then(|| Event::PointerMoved(egui::pos2(local[0] as f32/scale,local[1] as f32/scale)))
+    }).unwrap_or(Event::PointerGone);
+    raw.events.insert(0,event);
 }
 
 #[cfg(test)]
@@ -106,6 +130,16 @@ mod tests {
     use super::*;
     fn dest() -> Surface {
         Surface { origin:[-1000,100],size:[1200,900],outer:[-1004,75,204,1004],monitor:Some([1920,1080]),native_ppp:1.5 }
+    }
+    #[test]
+    fn stationary_pointer_follows_resize_and_respects_leave() {
+        let mut raw = RawInput::default();
+        refresh_pointer(&mut raw, dest(), 1.5, Some([-850,250]));
+        assert_eq!(raw.events, vec![Event::PointerMoved(egui::pos2(100.,100.))]);
+        raw.events.clear();
+        refresh_pointer(&mut raw, dest(), 1.5, Some([-1001,250]));
+        refresh_pointer(&mut raw, dest(), 1.5, Some([-850,250]));
+        assert_eq!(raw.events, vec![Event::PointerGone]);
     }
     #[test] fn root_resize_rebases_all_queued_positions_once_without_changing_clicks() {
         let p=egui::pos2(16.,32.);
