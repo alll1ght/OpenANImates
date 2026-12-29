@@ -5965,7 +5965,8 @@ impl eframe::App for App {
                 #[cfg(not(all(feature="desktop",target_os="windows")))]
                 let camera_rect = rect;
     #[cfg(all(feature="desktop",target_os="windows"))]
-                let camera_rect = if !self.transition.active() && self.input_native.enabled() && scene_mode == WindowMode::Transparent {
+                // Interpolate to the same physical camera used on the first idle frame.
+                let camera_rect = if self.input_native.enabled() && scene_mode == WindowMode::Transparent {
                     self.desktop_canvas.camera(mode_layout.camera, ctx.pixels_per_point())
                 } else { mode_layout.camera };
                 let mut view = View::new(camera_rect, zoom * self.state.distance_scale(), Pose::Front);

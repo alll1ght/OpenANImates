@@ -251,6 +251,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn handoff_keeps_physical_camera_after_resume() {
+        let mut canvas = Canvas::default();
+        for (start, end) in [(2., 1.), (1., 2.)] {
+            canvas.sync_dpi(Vec2::new(1920.,1080.), start);
+            let target = Rect::from_center_size(egui::pos2(-860.,470.), reference(Vec2::new(1920.,1080.)));
+            let endpoint = canvas.camera(target, end);
+            canvas.resume(target.size(), 1.);
+            canvas.sync_dpi(Vec2::new(1920.,1080.), end);
+            assert_eq!(canvas.camera(target, end), endpoint);
+            assert_eq!(endpoint.size()*end, Vec2::new(1800.,1880.));
+        }
+    }
+
     #[test] fn suspended_or_maximized_window_never_resizes(){
         assert!(!drawable(true,false,900,940));assert!(!drawable(false,true,900,940));
         assert!(!drawable(false,false,1,1));assert!(drawable(false,false,900,940));
