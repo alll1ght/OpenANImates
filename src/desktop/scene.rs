@@ -87,6 +87,13 @@ pub struct Model {
     /// Lowest point of the posed pelvis, in the same space as the rendered vertices.
     pub(super) ledge_support: Option<Vec3>,
     pub(super) feet: [Option<(Vec3, Vec3, f32)>; 2],
+    /// Pickup/release targets follow the avatar but not the try-on gesture itself.
+    pub(super) feet_ungestured: [Option<(Vec3, Vec3, f32)>; 2],
+    /// Posed, source-ordered corners of a loose shoe as if attached. Only populated
+    /// on request during fitting; not rendered, included in hits, or used for grounding.
+    pub(super) equip_shell: [Vec<Vec3>;2],
+    pub(super) shoe_sides:std::collections::HashMap<usize,usize>,
+    pub(super) wearable_faces: std::collections::HashMap<usize, super::wardrobe_interaction::Kind>,
     pub(super) soles: [Option<f32>; 2],
     pub(super) nylon_faces: std::collections::HashMap<usize, super::nylon::Face>,
     pub(super) nylon_masks: std::collections::HashMap<usize, std::sync::Arc<super::nylon::Mask>>,
@@ -124,8 +131,11 @@ impl Model {
     }
     pub(super) fn truncate_authored_meta(&mut self, n:usize) {
         if n==0 {
+            self.shoe_sides.clear();self.wearable_faces.clear();
             self.grip_passthrough.clear();self.nylon_faces.clear();
         }else{
+            self.shoe_sides.retain(|i,_|*i<n);
+            self.wearable_faces.retain(|i,_|*i<n);
             self.grip_passthrough.retain(|i|*i<n);
             self.nylon_faces.retain(|i,_|*i<n);
         }
@@ -142,13 +152,13 @@ impl Model {
         }
         self.unique.clear();self.rotated.clear();
         let authored=self.face_meta_cached && self.face_topology_epoch.is_some();
-        let (grip_passthrough,nylon_faces)=if authored {
-            (self.grip_passthrough,self.nylon_faces)
+        let (shoe_sides,wearable_faces,grip_passthrough,nylon_faces)=if authored {
+            (self.shoe_sides,self.wearable_faces,self.grip_passthrough,self.nylon_faces)
         }else{Default::default()};
         Self{face_runs:self.face_runs,run_owner:self.run_owner,eager_faces:self.eager_faces,lazy_source:self.lazy_source,surfaces:self.surfaces,fragment_faces:self.fragment_faces,
             indexed:self.indexed,unique:self.unique,rotated:self.rotated,
             face_topology_epoch:self.face_topology_epoch,face_meta_cached:authored,
-            grip_passthrough,nylon_faces,..Self::default()}
+            shoe_sides,wearable_faces,grip_passthrough,nylon_faces,..Self::default()}
     }
 }
 #[derive(Clone, Copy)]
@@ -222,6 +232,21 @@ impl Model {
         let result=source.append(self,part,indices,targets,cloth,points,start,role,color,context,state,section);
         self.lazy_source=source;
         if let Some(soles)=result{self.soles=soles;true}else{false}
+    }
+    pub(super) fn extract_wearable_side(&self,kind:super::wardrobe_interaction::Kind,side:Option<usize>)->Option<Self>{
+        let mut out=Self{metre:self.metre,hide_shadow:true,materials:self.materials.iter().map(|m|super::material::MaterialSet{
+            samples:m.samples.clone(),masks:m.masks.clone(),mask_texture:m.mask_texture,
+        }).collect(), ..Default::default()};
+        for (i,f) in self.faces().iter().enumerate() {
+            if self.wearable_faces.get(&i)!=Some(&kind) || side.is_some_and(|s|self.shoe_sides.get(&i)!=Some(&s)){continue;}
+            out.eager_faces.push(Face{target:None,..*f});
+            if let Some(tag)=self.fragment_faces.get(i){out.fragment_faces.push(*tag);}
+            out.surfaces.push(self.surfaces.get(i).copied().flatten());
+            out.draw_faces.push(self.draw_faces.get(i).copied().flatten());
+            out.lighting.push(self.lighting.get(i).copied().flatten());
+            out.indexed.push([u32::MAX;3]);
+        }
+        (!out.eager_faces.is_empty()).then_some(out)
     }
     pub(super) fn mannequin_turn_pivot(state: &Companion) -> Vec3 {
         vec3(-0.06525 * state.turn_style.sign(), 0., 0.0405)

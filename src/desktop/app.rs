@@ -35,6 +35,7 @@ mod window_transition;
 mod desktop_canvas;
 #[cfg(all(feature="desktop",target_os="windows"))]
 mod mode_input;
+mod wardrobe_interaction;
 mod inspect_turn;
 mod menu_layout;
 pub use input_mask::inspect_input_mask;
@@ -818,6 +819,10 @@ struct App {
     #[cfg(all(feature="desktop",target_os="windows"))]
     desktop_canvas: desktop_canvas::Canvas,
     #[cfg(all(feature="desktop",target_os="windows"))]
+    dropped_shoes:[Option<wardrobe_interaction::DropModel>;2],
+    #[cfg(all(feature="desktop",target_os="windows"))]
+    shoe_controls:wardrobe_interaction::FootwearControls,
+    #[cfg(all(feature="desktop",target_os="windows"))]
     seat_order: windows_surfaces::SeatOrder,
     #[cfg(all(feature="desktop",target_os="windows"))]
     transition: window_transition::Runtime,
@@ -868,6 +873,7 @@ struct App {
     /// An outfit being changed with a snap of the fingers.
     switching: Option<Switch>,
     avatar_change: Option<avatar_change::Change>,
+    avatar_status: Option<avatar_change::Status>,
     /// An authored motion being played: its name, when it began, and how many knocks have landed.
     performing: Option<(String, u64, usize)>,
     /// Whether the angry emotion burst before the final 3 hard knocks has already fired.
@@ -985,6 +991,10 @@ impl Default for App {
     #[cfg(all(feature="desktop",target_os="windows"))]
             desktop_canvas: Default::default(),
     #[cfg(all(feature="desktop",target_os="windows"))]
+            dropped_shoes:[None,None],
+            #[cfg(all(feature="desktop",target_os="windows"))]
+            shoe_controls:Default::default(),
+    #[cfg(all(feature="desktop",target_os="windows"))]
             seat_order: Default::default(),
     #[cfg(all(feature="desktop",target_os="windows"))]
             transition: Default::default(),
@@ -1023,6 +1033,7 @@ impl Default for App {
             releasing: None,
             switching: None,
             avatar_change: None,
+            avatar_status: None,
             performing: None,
             knock_angry_triggered: false,
             knock_anchor: None,
@@ -1539,6 +1550,8 @@ impl App {
             r.warmup = Some((start_t, 1.0));
             r.live_blend = 0.0;
         }
+    #[cfg(all(feature="desktop",target_os="windows"))]
+        {self.dropped_shoes=[None,None];self.shoe_controls=Default::default();}
         self.mesh = next;
     #[cfg(all(feature="desktop",target_os="windows"))]
         {self.desktop_canvas=Default::default();}
@@ -1602,19 +1615,32 @@ impl App {
                 // If the chosen GLB/glTF lives inside an OpenANImates package folder (`avatar.json`),
                 // load the full package automatically so outfits, surface profiles, and rig-dynamics work.
                 if let Some(manifest) = path.parent().map(|d| d.join("avatar.json")).filter(|m| m.is_file()) {
-                    if let Ok(pkg) = crate::avatar::Package::open(&manifest) {
-                        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                        let matched_outfit = pkg.1.wardrobe.outfits.iter().find(|o| {
-                            o.asset.as_deref().and_then(|p| Path::new(p).file_name()).and_then(|s| s.to_str()) == Some(fname)
-                        }).map(|o| o.id.clone());
-                        let (mut p, mut state) = self.saved.stage_avatar(&self.state, Some(&manifest))?;
-                        if let Some(oid) = matched_outfit {
-                            if let Some(sel) = state.select(&oid) {
-                                state.set_outfit(sel);
-                                p.capture(&state, &self.chat);
+                    if let Ok((_,pkg))=crate::avatar::Package::open(&manifest) {
+                        if avatar_change::package_contains(&pkg,&path) {
+                            let (mut p, mut state)=self.saved.stage_avatar(&self.state,Some(&manifest))?;
+                            // Canonical equality identifies the exact package member, including hair variants.
+                            if !p.selected_asset(&state).is_some_and(|asset|avatar_change::same_file(asset,&path)) {
+                                let mut matched=false;
+                                for outfit in &pkg.wardrobe.outfits {
+                                    let Some(sel)=state.select(&outfit.id) else {continue};
+                                    state.set_outfit(sel);
+                                    if let Some((hair,_))=outfit.hair_assets.iter().find(|(_,asset)|avatar_change::same_file(asset,&path)) {
+                                        state.set_hairstyle(hair.clone());
+                                    } else if outfit.asset.as_deref().or(pkg.asset.as_deref()).is_some_and(|asset|avatar_change::same_file(asset,&path)) {
+                                        // A hairstyle override must not silently substitute another model.
+                                        if outfit.hair_assets.contains_key(&state.hairstyle) {
+                                            let mut base="default".to_owned();
+                                            while outfit.hair_assets.contains_key(&base){base.push('_');}
+                                            state.set_hairstyle(base);
+                                        }
+                                    }
+                                    if p.selected_asset(&state).is_some_and(|asset|avatar_change::same_file(asset,&path)) {matched=true;break;}
+                                }
+                                if !matched {return Err(i18n::tr("Пакет не позволяет выбрать указанный файл").into_owned());}
                             }
+                            p.capture(&state,&self.chat);
+                            return self.commit_avatar(ctx,p,state);
                         }
-                        return self.commit_avatar(ctx, p, state);
                     }
                 }
                 (Some(path), true)
@@ -1771,6 +1797,10 @@ impl App {
             || self.state.hairstyle != previous.hairstyle
             || !installed
         {
+            if let Some(Resource::Animated(r))=&mut self.mesh {r.wear.reset();}
+            #[cfg(all(feature="desktop",target_os="windows"))]
+            {self.dropped_shoes=[None,None];self.shoe_controls=Default::default();}
+            self.frame.invalidate();
             let path = self.saved.selected_asset(&self.state).map(Path::to_owned);
             if let Err(e) = self.sync_asset(ctx, path.as_deref()) {
                 self.state = previous;
@@ -3238,6 +3268,11 @@ impl App {
 
                 let mut render_content = |this: &mut Self, ui: &mut egui::Ui, avatar_choice: &mut Option<AvatarSelection>, close: &mut bool| {
                     *close |= theme::header(ui, this.settings_page.title());
+                    if let Some(status) = &this.avatar_status {
+                        if status.show_in_settings(ui) {
+                            this.avatar_status = None;
+                        }
+                    }
                     if let Some(parent) = this.settings_page.parent() {
                         ui.add_space(4.);
                         if theme::quiet(ui, "← Назад").clicked() {
@@ -3341,6 +3376,27 @@ impl App {
                                                     theme::choices(ui, "Режим окна", &mut mode, WINDOW_MODES);
                                                     this.set_window_mode(ctx, mode);
                                                     theme::rule(ui);
+                                                }
+    #[cfg(all(feature="desktop",target_os="windows"))]
+                                                if let Some(Resource::Animated(r))=&mut this.mesh {
+                                                    use wardrobe_interaction::Kind;
+                                                    #[cfg(all(feature="desktop",target_os="windows"))]
+                                                    {
+                                                        let active=r.wear.shoe_off(0) || r.wear.shoe_off(1);
+                                                        let can=r.wearable_status(&this.state,Kind::Footwear).1>0;
+                                                        let label=if active{"Надеть обувь"}else{"Снять обувь"};
+                                                        if ui.add_enabled(can,egui::Button::new(label)).clicked(){
+                                                            if active{
+                                                                r.wear.reset();this.dropped_shoes=[None,None];this.frame.invalidate();
+                                                                this.shoe_controls.note("button_equip","Обувь возвращена.");
+                                                            }else{
+                                                                this.shoe_controls.pending=true;
+                                                            }
+                                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                                        }
+                                                        theme::note(ui,"ЛКМ на ботинке: снять и взять. Ctrl + ЛКМ: двигать ногу, не снимая обувь. Верните ботинок к его стопе.");
+                                                        if let Some(msg)=this.shoe_controls.message{theme::note(ui,msg);}
+                                                    }
                                                 }
                                                 let old_camera = (this.target_zoom, this.desktop_offset);
                                                 let zoom = format!("{:.0}%", this.target_zoom * 100.);
@@ -5766,6 +5822,10 @@ impl eframe::App for App {
                 }
             }
         }
+        #[cfg(all(feature="desktop",target_os="windows"))]
+        let mut shoe_targets=wardrobe_interaction::FootTargets::default();
+        #[cfg(all(feature="desktop",target_os="windows"))]
+        let mut shoe_drawn=[false;2];
         let blocked = self.menu.is_some() || (self.settings && !Self::detached_settings(ctx)) || self.chatting;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
@@ -6125,6 +6185,19 @@ impl eframe::App for App {
                 let mut head_circle = None;
                 let mut head_anchor = None;
                 let mut launch_anchor = None;
+    #[cfg(all(feature="desktop",target_os="windows"))]
+                let mut carry_request=None;
+    #[cfg(all(feature="desktop",target_os="windows"))]
+                let mut button_remove=[None,None];
+                let mut wear_dragging=false;
+    #[cfg(all(feature="desktop",target_os="windows"))]
+                if let Some(Resource::Animated(r))=&mut self.mesh {
+                    r.wear.advance(ms as f32 * 0.001);
+                    if r.wear.pose.animating() || self.dropped_shoes.iter().flatten().any(|d|d.preview()) {
+                        self.frame.invalidate();
+                        ctx.request_repaint();
+                    }
+                }
                 let (hit, anchor, nylon_hit, foot_grip) = if let Some(Resource::Animated(r)) = &self.mesh {
                     // A hand or a foot is taken before anything else under the pointer, even from
                     // behind cloth.
@@ -6142,6 +6215,50 @@ impl eframe::App for App {
                         press.or(pointer),
                         Some(&mut self.nylon),
                     );
+                    #[cfg(all(feature="desktop",target_os="windows",ani_dx12))]
+                    let shoe_gpu=self.gpu.as_ref().zip(r.fragments.as_ref()).map(|(renderer,assets)|
+                        wardrobe_interaction::ShoeGpu{renderer,assets,lighting:self.lighting});
+                    #[cfg(all(feature="desktop",target_os="windows",not(ani_dx12)))]
+                    let shoe_gpu:Option<wardrobe_interaction::ShoeGpu<'_>>=None;
+                    #[cfg(all(feature="desktop",target_os="windows"))]
+                    if std::mem::take(&mut self.shoe_controls.pending) {
+                        if self.contact.is_some() || self.state.hammer || self.avatar_change.is_some() {
+                            self.shoe_controls.note("busy","Закончите текущее действие и повторите.");
+                        } else if r.wearable_status(&self.state,wardrobe_interaction::Kind::Footwear).1==0 {
+                            self.shoe_controls.note("not_bound","Отдельная обувь с подтверждённой нижней поверхностью не найдена.");
+                        }else{
+                            // A detached settings viewport cannot supply the avatar frame or HWND.
+                            // Resolve the command here on the root viewport, just like a drag.
+                            for side in 0..2 {
+                                if !frame.model.shoe_sides.values().any(|&s|s==side){continue;}
+                                match wardrobe_interaction::DropModel::from_window(_frame,&frame.model,view,ctx.pixels_per_point(),view.center,&r.wear_images,side,shoe_gpu.as_ref()){
+                                    Ok((drop,_,_))=>button_remove[side]=Some(drop),
+                                    Err((tag,msg))=>self.shoe_controls.note(tag,msg),
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(all(feature="desktop",target_os="windows"))]
+                    if self.dropped_shoes.iter().any(Option::is_some){
+                        for (side,prop) in self.dropped_shoes.iter().enumerate(){if prop.as_ref().is_some_and(|p|p.awaiting_mesh()){
+                            shoe_drawn[side]=frame.model.shoe_sides.values().any(|&s|s==side);
+                        }}
+                        if let Some(overlay)=windows_surfaces::Overlay::from_frame(_frame,ctx.pixels_per_point()){
+                            let origin=overlay.origin+overlay.client_offset;
+                            shoe_targets=wardrobe_interaction::FootTargets::from_frame(&frame.model,view,origin);
+                            for drop in self.dropped_shoes.iter_mut().flatten(){drop.prepare_dressing(&frame.model,view,origin,ctx.pixels_per_point(),&r.wear_images,shoe_gpu.as_ref());}
+                            
+                        }
+                    }
+    #[cfg(all(feature="desktop",target_os="windows"))]
+                    if let Some(at)=press.filter(|_|clear && !self.state.hammer && self.contact.is_none() && !ctx.input(|i|i.modifiers.ctrl)) {
+                        if let Some(side)=input_mask::shoe_hit(frame.faces(),&frame.model,r,at,view) {
+                            match wardrobe_interaction::DropModel::from_window(_frame,&frame.model,view,ctx.pixels_per_point(),at,&r.wear_images,side,shoe_gpu.as_ref()){
+                                Ok((drop,screen_press,targets))=>{carry_request=Some((drop,screen_press));shoe_targets=targets;}
+                                Err((tag,msg))=>self.shoe_controls.note(tag,msg),
+                            }
+                        }
+                    }
                     #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
                     {
                         let projected = view.rot() * r.scaled(r.ledge_anchor());
@@ -6290,6 +6407,24 @@ impl eframe::App for App {
                     }
                     (None, None, None, None)
                 };
+                #[cfg(all(feature="desktop",target_os="windows"))]
+                if let (Some((mut prop,screen_press)),Some(Resource::Animated(r)))=(carry_request,&mut self.mesh){
+                    if prop.acquire_at(&mut r.wear,screen_press){
+                        let side=prop.side;self.dropped_shoes[side]=Some(prop);
+                        self.shoe_controls.note("carry_from_foot","Обувь в руке. Отпустите у стопы, чтобы надеть, или в стороне: она упадёт к нижней границе экрана.");
+                        
+                        self.window_press=None;self.frame.invalidate();wear_dragging=true;ctx.request_repaint();
+                    }
+                }
+                #[cfg(all(feature="desktop",target_os="windows"))]
+                if let Some(Resource::Animated(r))=&mut self.mesh {
+                    for (side,entry) in button_remove.into_iter().enumerate(){
+                        if let Some(prop)=entry {if r.wear.acquire_shoe(side){
+                            self.dropped_shoes[side]=Some(prop);
+                            self.shoe_controls.note("button_remove","Обувь снята.");self.frame.invalidate();ctx.request_repaint();
+                        }}
+                    }
+                }
                 // Use the rendered mesh hit, not the rectangular overlay or global cursor.
                 let inspect_hit = hit.is_some() && !primary_down && pointer.is_some_and(|p| rect.contains(p));
                 let wheel_hit=inspect_hit && ctx.input(|i|i.pointer.hover_pos().is_some());
@@ -6339,7 +6474,7 @@ impl eframe::App for App {
                 {
                     ctx.request_repaint_after(Duration::from_millis(16));
                 }
-                if clear {
+                if clear && !wear_dragging {
                     let touch_wait = ctx.input(|i| {
                         i.any_touches() && i.pointer.primary_down() && i.multi_touch().is_none()
                     }) && self.contact.is_none()
@@ -6566,7 +6701,7 @@ impl eframe::App for App {
                 // Allow head petting only while holding LMB (dragging her hand over her head
                 // or sweeping across her crown with LMB held).
                 let hand_held = self.contact.is_some_and(|(t, _)| matches!(t, Target::LeftHand | Target::RightHand));
-                self.hover_pet(primary_down,clear,hand_held,pointer,head_circle);
+                self.hover_pet(primary_down,clear && !wear_dragging,hand_held,pointer,head_circle);
                 self.handle_grab_events();
                 if self.contact.is_some_and(|(t, _)| t == Target::Head) && pointer.is_none() {
                     self.stroke_sample = None;
@@ -6670,6 +6805,36 @@ impl eframe::App for App {
                     self.backdrop.paint_border(layer.painter(),rect);
                 }
             });
+        #[cfg(all(feature="desktop",target_os="windows"))]
+        if let Some(Resource::Animated(r))=&mut self.mesh{
+            for (side,entry) in self.dropped_shoes.iter_mut().enumerate(){
+                let Some(drop)=entry.as_mut() else {r.wear.pose.set_equip_preview(side,false);continue;};
+                if !r.wear.shoe_off(side){
+                    // The new real mesh was submitted above; retire the last
+                    // aligned native frame only now (not one frame too early).
+                    r.wear.pose.set_equip_preview(side,false);
+                    if !drop.awaiting_mesh() || shoe_drawn[side] || drop.handoff_expired() {*entry=None;}
+                    else {ctx.request_repaint();}
+                    continue;
+                }
+                use wardrobe_interaction::PropEvent;
+                let event=drop.show(ctx,shoe_targets);
+                let preview=drop.preview();
+                r.wear.pose.set_equip_preview(side,preview);
+                if !matches!(event,PropEvent::Visible){
+                    match event{
+                        PropEvent::CreateFailed=>self.shoe_controls.note("native_create_failed","Не удалось создать прозрачное окно обуви. Обувь возвращена."),
+                        PropEvent::MoveFailed=>self.shoe_controls.note("native_move_failed","Не удалось разместить окно обуви. Обувь возвращена."),
+                        PropEvent::Equipped=>self.shoe_controls.note("prop_equip","Обувь надета."),
+                        PropEvent::Visible=>unreachable!(),
+                    }
+                    r.wear.equip_shoe(side);
+                    self.frame.invalidate();
+                    if !drop.awaiting_mesh(){*entry=None;}
+                    ctx.request_repaint();
+                }
+            }
+        }
         let previous = (self.saved.avatar_package.is_some()
             || ((!self.saved.outfit_assets.is_empty()
                 || matches!(

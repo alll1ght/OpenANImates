@@ -118,6 +118,13 @@ fn static_charts(model:&Model) -> bool {
         f.bary == [Vec3::X,Vec3::Y,Vec3::Z])
 }
 impl Geometry {
+    #[cfg(test)]
+    pub(super) fn heel_test_stream(&self) -> (&[u32], &[f32]) { (&self.indices, &self.vertices) }
+    #[cfg(test)]
+    pub(super) fn heel_test_color_indices(&self, part:usize) -> Vec<u32> {
+        self.solid.iter().chain(&self.blend).filter(|r| r.material==part)
+            .flat_map(|r| self.indices[r.start as usize..(r.start+r.count) as usize].iter().copied()).collect()
+    }
     fn gpu_layout_without_cpu_rows(&self)->bool {
         // GPU-only eligibility is independent of opacity. Blended ranges
         // still need the exact per-triangle view depth and original sort.
@@ -961,6 +968,14 @@ impl Renderer {
     pub unsafe fn clear(&self) {
         dx12::close();
         *self.active.lock().unwrap() = Weak::new();
+    }
+    pub(super) unsafe fn capture_shoe(&self,model:&Model,assets:&Arc<Assets>,view:View,size:[usize;2],dpi:f32,
+        lighting:crate::profile::LightingSettings,reference:bool)->Option<Vec<u8>>{
+        let active=self.active.lock().unwrap();
+        if active.as_ptr()!=Arc::as_ptr(assets)||dpi<=0.||size.iter().any(|&v|v==0||v>1024){return None;}
+        let rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(size[0] as f32/dpi,size[1] as f32/dpi));
+        let geometry=Geometry::new(model,&view.project_gl(model),assets,view,rect,lighting);
+        dx12::capture(&geometry,assets,size[0] as i32,size[1] as i32,rect,reference)
     }
     pub fn callback(
         self: &Arc<Self>,

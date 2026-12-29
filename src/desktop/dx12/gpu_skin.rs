@@ -429,6 +429,7 @@ mod correction_tests {
                     assert_eq!((u.part,u.source,u.bary,u.mask_uv ),
                                (v.part,v.source,v.bary,v.mask_uv ));
                 }
+                assert_eq!(a.model.shoe_sides,b.model.shoe_sides);
                 assert_eq!(a.model.grip_passthrough,b.model.grip_passthrough);
                 if i==5{
                     for y in [0.2,0.5,0.8]{

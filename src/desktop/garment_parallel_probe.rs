@@ -23,9 +23,11 @@ pub(super) fn model(a:&Model,b:&Model){
     #[cfg(ani_dx12)]assert!(a.face_runs==b.face_runs,"metadata run identity");
     assert_eq!(a.anchors.len(),b.anchors.len());for(x,y)in a.anchors.iter().zip(&b.anchors){assert_eq!(x.0,y.0);assert_eq!(v(x.1),v(y.1));}
     let foot=|x:Option<(Vec3,Vec3,f32)>|x.map(|(a,b,c)|(v(a),v(b),c.to_bits()));
-    assert_eq!(a.feet.map(foot),b.feet.map(foot));
+    assert_eq!(a.feet.map(foot),b.feet.map(foot));assert_eq!(a.feet_ungestured.map(foot),b.feet_ungestured.map(foot));
     assert_eq!(a.soles.map(|x|x.map(f32::to_bits)),b.soles.map(|x|x.map(f32::to_bits)));
     assert_eq!(a.head_axes.map(|q|q.to_array().map(f32::to_bits)),b.head_axes.map(|q|q.to_array().map(f32::to_bits)));
+    for i in 0..2{vertices(&a.equip_shell[i],&b.equip_shell[i]);}
+    assert_eq!(a.shoe_sides,b.shoe_sides);assert_eq!(a.wearable_faces.len(),b.wearable_faces.len());assert!(a.wearable_faces.iter().all(|(i,k)|b.wearable_faces.get(i)==Some(k)));
     assert_eq!(a.grip_passthrough,b.grip_passthrough);
     assert_eq!(a.nylon_faces.len(),b.nylon_faces.len());for(i,x)in &a.nylon_faces{let y=&b.nylon_faces[i];assert_eq!(x.part,y.part);assert_eq!(x.source,y.source);assert_eq!(x.bary.map(v),y.bary.map(v));assert_eq!(x.mask_uv.map(|x|x.to_array().map(f32::to_bits)),y.mask_uv.map(|x|x.to_array().map(f32::to_bits)));}
     assert_eq!(a.nylon_masks.len(),b.nylon_masks.len());for(i,x)in &a.nylon_masks{let y=&b.nylon_masks[i];assert_eq!(x.size,y.size);assert_eq!(x.origin.to_array().map(f32::to_bits),y.origin.to_array().map(f32::to_bits));assert_eq!(x.texels_per_uv.to_array().map(f32::to_bits),y.texels_per_uv.to_array().map(f32::to_bits));assert_eq!(x.pixels,y.pixels);}
@@ -56,7 +58,7 @@ fn actual_dense_garment_parallel_exact_parity(){
         for(x,y) in a.faces().iter().zip(b.faces()){assert_eq!(x.0.to_bits(),y.0.to_bits());assert_eq!(x.1.map(p),y.1.map(p));assert_eq!(x.2,y.2);assert_eq!(x.3,y.3);surface(x.4,y.4);}
         if k==0||k==15{
             assert_eq!(a.input_region(rect,&rig).as_ref(),b.input_region(rect,&rig).as_ref());
-            for x in [350.,450.,550.]{for y in [250.,500.,800.]{let at=Pos2::new(x,y);assert_eq!(scene::hit_test(a.faces(),Some(at)),scene::hit_test(b.faces(),Some(at)));}}
+            for x in [350.,450.,550.]{for y in [250.,500.,800.]{let at=Pos2::new(x,y);assert_eq!(scene::hit_test(a.faces(),Some(at)),scene::hit_test(b.faces(),Some(at)));assert_eq!(input_mask::shoe_hit(a.faces(),&a.model,&rig,at,view),input_mask::shoe_hit(b.faces(),&b.model,&rig,at,view));}}
         }
         state.advance(16);
     }
@@ -191,7 +193,7 @@ fn actual_dense_garment_whole_job_queue_exact_parity(){
         }
         if k%4==0{
             assert_eq!(a.input_region(rect,&ra).as_ref(),b.input_region(rect,&rb).as_ref());masks+=1;
-            for x in [350.,450.,550.]{for y in [250.,500.,800.]{let at=Pos2::new(x,y);assert_eq!(scene::hit_test(a.faces(),Some(at)),scene::hit_test(b.faces(),Some(at)));}}
+            for x in [350.,450.,550.]{for y in [250.,500.,800.]{let at=Pos2::new(x,y);assert_eq!(scene::hit_test(a.faces(),Some(at)),scene::hit_test(b.faces(),Some(at)));assert_eq!(input_mask::shoe_hit(a.faces(),&a.model,&ra,at,va),input_mask::shoe_hit(b.faces(),&b.model,&rb,at,vb));}}
         }
         state.advance(80);
     }

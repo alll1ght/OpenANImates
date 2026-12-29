@@ -1,6 +1,68 @@
 use super::{rig, scene::{Model, Projected, View}, App, AvatarSelection};
 use crate::Target;
 use eframe::egui::{self, Color32, Rect};
+use std::{path::Path, time::{Duration, Instant}};
+
+pub(super) fn same_file(a: &Path,b: &Path) -> bool {
+    a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a,b)|a==b)
+}
+
+pub(super) fn package_contains(pkg:&crate::avatar::Package,file:&Path)->bool {
+    pkg.asset.iter().chain(pkg.wardrobe.outfits.iter().flat_map(|o|o.asset.iter().chain(o.hair_assets.values())))
+        .any(|asset|same_file(asset,file))
+}
+
+fn selection_label(s:&AvatarSelection)->String {
+    match s {
+        AvatarSelection::File(p)|AvatarSelection::Package(p)=>p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned(),
+        AvatarSelection::Outfit=>super::i18n::tr("наряд").into_owned(),
+        AvatarSelection::Previous=>super::i18n::tr("предыдущая модель").into_owned(),
+    }
+}
+pub(super) struct Status {
+    message: String,
+    error: bool,
+}
+
+impl Status {
+    fn loading(s: &AvatarSelection) -> Self {
+        Self {
+            message: format!("{}: {}", super::i18n::tr("Загрузка"), selection_label(s)),
+            error: false,
+        }
+    }
+
+    fn finished(label: &str, result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self {
+                message: format!("{}: {label}", super::i18n::tr("Модель загружена")),
+                error: false,
+            },
+            Err(e) => Self {
+                message: format!("{} {label}: {e}", super::i18n::tr("Не удалось загрузить")),
+                error: true,
+            },
+        }
+    }
+
+    // Keep the latest result available even when settings were closed during loading.
+    pub(super) fn show_in_settings(&self, ui: &mut egui::Ui) -> bool {
+        if self.error {
+            ui.colored_label(Color32::from_rgb(255, 182, 175), &self.message);
+            ui.small_button(super::i18n::tr("Скрыть ошибку загрузки")).clicked()
+        } else {
+            ui.horizontal_top(|ui| {
+                let dismiss = ui.small_button("×").clicked();
+                ui.add(egui::Label::new(&self.message).wrap());
+                dismiss
+            }).inner
+        }
+    }
+}
+
+fn covered_or_timeout(covered_at:Option<f64>,now:f64,wait:Duration)->bool {
+    covered_at.is_some_and(|at|now>at)||wait>=Duration::from_millis(750)
+}
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +115,7 @@ pub(super) struct Change {
     next: Option<AvatarSelection>,
     time: f32,
     covered_at: Option<f64>,
+    cover_wait: Option<Instant>,
     bounds: Rect,
     wrist_y: Option<f32>,
 }
@@ -61,6 +124,53 @@ pub(super) struct Change {
 mod tests {
     use super::*;
 
+    #[test]
+    fn failed_change_does_not_replace_unrelated_settings_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        let ctx = egui::Context::default();
+        app.notice = "unrelated".to_owned();
+        app.request_avatar_change(&ctx, AvatarSelection::File(dir.path().join("missing.vrm")));
+        app.avatar_change.as_mut().unwrap().covered_at = Some(-1.);
+        app.tick_avatar_change(&ctx, 10.);
+        assert!(app.avatar_status.as_ref().is_some_and(|s| s.error));
+        app.avatar_status = None;
+        assert_eq!(app.notice, "unrelated");
+    }
+
+    #[test]
+    fn stalled_cover_has_a_bounded_wait() {
+        assert!(!covered_or_timeout(None,0.,Duration::from_millis(749)));
+        assert!(covered_or_timeout(None,0.,Duration::from_millis(750)));
+        assert!(!covered_or_timeout(Some(1.),1.,Duration::ZERO));
+        assert!(covered_or_timeout(Some(1.),1.01,Duration::ZERO));
+    }
+    #[test]
+    fn file_membership_does_not_match_unrelated_sibling_or_basename() {
+        let d=tempfile::tempdir().unwrap();
+        let base=d.path().join("base.vrm");let other=d.path().join("other.vrm");
+        std::fs::write(&base,b"x").unwrap();std::fs::write(&other,b"x").unwrap();
+        let pkg=crate::avatar::Package{asset:Some(base.clone()),wardrobe:std::sync::Arc::new(crate::wardrobe::Wardrobe::preset(false))};
+        assert!(package_contains(&pkg,&base));assert!(!package_contains(&pkg,&other));
+        assert!(!same_file(&base,&d.path().join("missing.vrm")));
+    }
+    #[test]
+    fn headless_avatar_selection_keeps_old_model_on_invalid_file_and_can_retry() {
+        let d=tempfile::tempdir().unwrap();
+        let a=d.path().join("first.obj");let b=d.path().join("second.obj");
+        std::fs::write(&a,"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        std::fs::write(&b,"v 0 0 0\nv 2 0 0\nv 0 2 0\nf 1 2 3\n").unwrap();
+        let bad=d.path().join("invalid.vrm");std::fs::write(&bad,b"not a VRM").unwrap();
+        let mut app=App::default();let ctx=egui::Context::default();
+        app.select_avatar(&ctx,AvatarSelection::File(a.clone())).unwrap();
+        assert_eq!(app.loaded_path,a.to_string_lossy());assert!(app.mesh.is_some());
+        assert!(app.select_avatar(&ctx,AvatarSelection::File(bad)).is_err());
+        assert_eq!(app.loaded_path,a.to_string_lossy());assert_eq!(app.saved.selected_asset(&app.state),Some(a.as_path()));
+        app.select_avatar(&ctx,AvatarSelection::File(b.clone())).unwrap();
+        assert_eq!(app.loaded_path,b.to_string_lossy());
+        app.select_avatar(&ctx,AvatarSelection::File(b.clone())).unwrap();
+        assert_eq!(app.loaded_path,b.to_string_lossy());
+    }
     #[test]
     fn panel_tracks_the_posed_wrists_and_covers_the_silhouette_at_the_apex() {
         let motion = rig::task_anim::avatar_change_motion();
@@ -78,7 +188,7 @@ mod tests {
 
 impl Change {
     fn new(target: AvatarSelection) -> Self {
-        Self { target: Some(target), next: None, time: 0., covered_at: None, bounds: Rect::NOTHING, wrist_y: None }
+        Self { target: Some(target), next: None, time: 0., covered_at: None, cover_wait: None, bounds: Rect::NOTHING, wrist_y: None }
     }
 
     pub(super) fn update_geometry(&mut self, model: &Model, view: View, faces: &[Projected]) {
@@ -142,6 +252,7 @@ impl Change {
 
 impl App {
     pub(super) fn request_avatar_change(&mut self, ctx: &egui::Context, target: AvatarSelection) {
+        self.avatar_status = Some(Status::loading(&target));
         match &mut self.avatar_change {
             Some(change) if change.target.is_some() => change.target = Some(target),
             Some(change) => change.next = Some(target),
@@ -157,11 +268,18 @@ impl App {
         if change.target.is_some() {
             change.time = (change.time + dt).min(motion.raise[1]);
             // The outgoing avatar must actually paint a covered frame before a blocking load.
-            if change.covered_at.is_some_and(|at| ctx.input(|i| i.time) > at) {
-                if let Some(target) = change.target.take() {
-                    match self.select_avatar(ctx, target) {
-                        Ok(()) => self.switching = None,
-                        Err(error) => self.notice = error,
+            if change.time >= motion.raise[1] {
+                let wait=change.cover_wait.get_or_insert_with(Instant::now).elapsed();
+                if covered_or_timeout(change.covered_at,ctx.input(|i|i.time),wait) {
+                    if let Some(target)=change.target.take() {
+                        let label=selection_label(&target);
+                        let result=self.select_avatar(ctx,target);
+                        match &result {
+                            Ok(()) => self.switching = None,
+                            Err(error) => eprintln!("{} {label}: {error}", super::i18n::tr("Не удалось загрузить")),
+                        }
+                        self.avatar_status=Some(Status::finished(&label,result));
+                        // Continue revealing the old model on failure as well.
                     }
                 }
             }
@@ -170,7 +288,9 @@ impl App {
         }
         let active = change.time < motion.reveal[1] + 0.68;
         self.state.avatar_swap_time = active.then_some(change.time);
-        self.avatar_change = if active { Some(change) } else { change.next.map(Change::new) };
+        self.avatar_change = if active { Some(change) } else {
+            change.next.map(|next|{self.avatar_status=Some(Status::loading(&next));Change::new(next)})
+        };
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 }
