@@ -8341,7 +8341,7 @@ impl Rig {
         garment_fit::report_contact_profile();
         model
     }
-    #[cfg(all(feature = "desktop", not(target_os = "android")))]
+    #[cfg(any(test, all(feature = "desktop", not(target_os = "android"))))]
     pub(super) fn stream_bones(&self) -> Vec<String> {
         let mut names = self.bones.keys().filter(|n| crate::openani::supported(n)).cloned().collect::<Vec<_>>();
         names.sort();
