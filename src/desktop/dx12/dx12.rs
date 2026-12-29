@@ -68,6 +68,7 @@ unsafe fn hash_ffi_pod<T>(data:&[T])->[u8;32]{
 extern "C" {
     fn ani_setup_fx(images: *const Image, n: u32) -> i32;
     fn ani_frame(frame: *const Frame) -> i32;
+    fn ani_capture_prop(frame:*const Frame,pixels:*mut u8,len:usize,reference:u32)->i32;
     fn ani_close();
 }
 pub(super) unsafe fn close() {
@@ -123,8 +124,16 @@ pub(super) unsafe fn install(
     Ok(())
 }
 pub(super) unsafe fn draw(g: &Geometry, a: &Assets, w: i32, h: i32, r: egui::Rect, corner: f32) {
+    submit(g,a,w,h,r,corner,None);
+}
+pub(super) unsafe fn capture(g:&Geometry,a:&Assets,w:i32,h:i32,r:egui::Rect,reference:bool)->Option<Vec<u8>>{
+    if !(1..=1024).contains(&w)||!(1..=1024).contains(&h)||g.gpu_skin.is_some()||g.vertices.is_empty(){return None;}
+    let mut out=vec![0;w as usize*h as usize*4];
+    (submit(g,a,w,h,r,0.,Some((&mut out,reference)))==1).then_some(out)
+}
+unsafe fn submit(g: &Geometry, a: &Assets, w: i32, h: i32, r: egui::Rect, corner: f32, capture:Option<(&mut [u8],bool)>)->i32 {
     if w <= 0 || h <= 0 {
-        return;
+        return 0;
     }
     let plain = Toon::default();
     let fallback = Material {
@@ -459,6 +468,10 @@ pub(super) unsafe fn draw(g: &Geometry, a: &Assets, w: i32, h: i32, r: egui::Rec
         height: h as u32,
         data,
     };
+    if let Some((out,reference))=capture{
+        // No skin validation, atlas upload, presentation or global renderer state transitions.
+        return ani_capture_prop(&f,out.as_mut_ptr(),out.len(),u32::from(reference));
+    }
     #[cfg(test)]
     if FRAME_HASH_REQUEST.with(|v|v.replace(false)){
         use sha2::Digest;
@@ -497,6 +510,7 @@ pub(super) unsafe fn draw(g: &Geometry, a: &Assets, w: i32, h: i32, r: egui::Rec
     if status == 0 {
         panic!("DX12 frame failed. See dx12.log");
     }
+    status
 }
 
 #[test]
@@ -506,4 +520,46 @@ fn dx12_frame_layout_matches_native_renderer() {
     assert_eq!(std::mem::offset_of!(Frame, data), 72);
     assert_eq!(std::mem::size_of::<Frame>(), 72 + 48 * 16 + 24);
     assert_eq!(super::FLOATS_PER_VERTEX, 30);
+}
+
+/// Check exact GPU shading and
+/// that a private pass cannot corrupt the primary context's subsequent draw.
+#[test]
+#[ignore="requires physical DX12 device; synthetic material triangles only"]
+fn dx12_offscreen_shoe_same_shader(){
+    let image=image::RgbaImage::from_fn(8,8,|x,y|image::Rgba([((x+1)*28) as u8,16,((y+1)*28) as u8,255]));
+    let sphere=image::RgbaImage::from_fn(8,8,|x,y|image::Rgba([155,(y*20) as u8,(x*29) as u8,255]));
+    let mut m=Material{alpha:1.,double:true,normal_scale:1.,power:16.,..Default::default()};
+    m.maps[0]=Some(MapRef{image:0,sampler:0});
+    m.maps[1]=Some(MapRef{image:1,sampler:0});
+    m.toon=Some(Toon{additive_matcap:Layer{texture:Some(TextureRef{index:1}),intensity:0.75,tint:[0.9,0.6,1.],..Default::default()},..Default::default()});
+    // Use real UVs and two depth layers to detect orientation/alpha mistakes.
+    let mut model=super::super::scene::Model{metre:1.,hide_shadow:true,..Default::default()};
+    for (depth,shift) in [(0.01,-0.05),(0.06,0.06)]{
+        let vertices=[Vec3::new(-0.2+shift,-0.2,depth),Vec3::new(0.25+shift,-0.15,depth),Vec3::new(shift,0.25,depth)];
+        let i=model.face_count();
+        model.push_face(super::super::scene::Face{vertices,color:egui::Color32::WHITE,target:None});
+        model.fragment_faces.push(super::Face{part:0,ids:[0,1,2],blend:None,normals:[Vec3::Z,Vec3::new(0.4,0.,0.9),Vec3::new(-0.3,0.3,0.9)],double_sided:true,skin:false});
+        model.surfaces.push(Some(super::super::scene::Surface{source:0,texture:None,gloss:[0;3],uv:[egui::pos2(0.,0.),egui::pos2(1.,0.),egui::pos2(0.5,1.)]}));
+        model.indexed.push([u32::MAX;3]);
+        assert_eq!(model.face_count(),i+1);
+    }
+    let assets=Arc::new(Assets::new(vec![m],[(0,image),(1,sphere)].into(),None));
+    let renderer=super::Renderer::new();
+    unsafe{renderer.install(&assets).unwrap();}
+    let size=[160,192];let rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(size[0] as f32,size[1] as f32));
+    let mut view=View::new(rect,1.,crate::Pose::Front);view.scale=225.;view.center=rect.center();
+    let light=crate::profile::LightingSettings::default();
+    let render=|reference|unsafe{renderer.capture_shoe(&model,&assets,view,size,1.,light,reference).unwrap()};
+    let a=render(true);
+    let start=std::time::Instant::now();let b=render(false);let cold=start.elapsed();
+    let start=std::time::Instant::now();let c=render(false);let warm=start.elapsed();
+    let d=render(true);
+    assert_eq!(a,b,"same scene shader must have exact RGBA readback");
+    assert_eq!(a,c);assert_eq!(a,d,"private renderer must not change the main shader resources");
+    let visible=a.chunks_exact(4).filter(|p|p[3]>8).count();
+    assert!(visible>100 && visible<size[0]*size[1]);
+    assert!(a.chunks_exact(4).all(|p|p[0]<=p[3]&&p[1]<=p[3]&&p[2]<=p[3]));
+    println!("prop/synthetic visible={} cold_ms={:.2} warm_ms={:.2} rgba_delta=0 main_delta=0",visible,cold.as_secs_f64()*1000.,warm.as_secs_f64()*1000.);
+    unsafe{renderer.clear();}
 }

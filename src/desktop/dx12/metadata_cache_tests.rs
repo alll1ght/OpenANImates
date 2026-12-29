@@ -72,6 +72,8 @@ fn exact_model(a:&Model,b:&Model){
         assert_eq!(a.blend.map(|v|v.map(vb)),b.blend.map(|v|v.map(vb)));
         assert_eq!(a.normals.map(vb),b.normals.map(vb));
     }
+    assert_eq!(a.shoe_sides,b.shoe_sides);
+    assert_eq!(a.wearable_faces,b.wearable_faces);
     assert_eq!(a.grip_passthrough,b.grip_passthrough);
     assert_eq!(a.nylon_faces.len(),b.nylon_faces.len());
     for (i,a) in &a.nylon_faces{
@@ -122,11 +124,15 @@ fn exact_metadata_and_mixed_bounds_probe(){
     let mut options=crate::profile::PhysicsSettings::default();options.stockings_tear=true;
     ca.set_physics(options);cb.set_physics(options);
     let mut ga:Option<Geometry>=None;let mut gb:Option<Geometry>=None;
-    let mut reused=0usize;let mut mixed=0usize;
-    let mut damage_requested=false;let mut damage_observed=false;
+    let mut reused=0usize;let mut mixed=0usize;let mut shoe_removed=false;
+    let mut restored=false;let mut damage_requested=false;let mut damage_observed=false;
+    let has_shoe=rig.wearable_status(&state,super::super::wardrobe_interaction::Kind::Footwear).1>0;
     let has_full_cloth=rig.has_nylon();
     for k in 0..12 {
         match k {
+            4 if has_shoe=>{shoe_removed=rig.wear.acquire_shoe(0);assert!(shoe_removed);}
+            5 if has_shoe=>{assert!(rig.wear.acquire_shoe(1));}
+            6 if has_shoe=>{rig.wear.equip_shoe(0);rig.wear.equip_shoe(1);restored=true;}
             8 if has_full_cloth=>{
                 let patch=Target::Stocking{left:true,row:3,col:5};
                 rig.damage_nylon(&state,&mut sa,patch);
@@ -160,11 +166,15 @@ fn exact_metadata_and_mixed_bounds_probe(){
         }
         reused+=b.model.face_meta_reused;
         mixed+=usize::from(gb.as_ref().unwrap().mixed_bounds_reused);
+        if k==4 && has_shoe{assert!(b.model.shoe_sides.values().all(|side|*side!=0));}
+        if k==5 && has_shoe{assert!(b.model.shoe_sides.is_empty());}
+        if k>=6 && has_shoe{assert!(b.model.shoe_sides.values().any(|side|*side==0));}
         damage_observed|=!b.model.nylon_masks.is_empty();
         state.advance(16);
     }
     assert!(reused>0,"test did not exercise retained authored maps");
     assert!(mixed>0,"test did not exercise reused mixed bound plan");
+    if has_shoe{assert!(shoe_removed && restored);}
     if has_full_cloth{assert!(damage_requested && damage_observed,"test did not exercise real damage map");}
-    println!("R15 exact metadata A/B 12 frames; retained source faces={reused}; bound-plan frames={mixed}; actual damage map={damage_observed}");
+    println!("R15 exact metadata A/B 12 frames; retained source faces={reused}; bound-plan frames={mixed}; shoe transitions={shoe_removed}/{restored}; actual damage map={damage_observed}");
 }
