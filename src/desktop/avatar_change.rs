@@ -125,6 +125,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_change_does_not_replace_unrelated_settings_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        let ctx = egui::Context::default();
+        app.notice = "unrelated".to_owned();
+        app.request_avatar_change(&ctx, AvatarSelection::File(dir.path().join("missing.vrm")));
+        app.avatar_change.as_mut().unwrap().covered_at = Some(-1.);
+        app.tick_avatar_change(&ctx, 10.);
+        assert!(app.avatar_status.as_ref().is_some_and(|s| s.error));
+        app.avatar_status = None;
+        assert_eq!(app.notice, "unrelated");
+    }
+
+    #[test]
     fn stalled_cover_has_a_bounded_wait() {
         assert!(!covered_or_timeout(None,0.,Duration::from_millis(749)));
         assert!(covered_or_timeout(None,0.,Duration::from_millis(750)));
@@ -261,8 +275,8 @@ impl App {
                         let label=selection_label(&target);
                         let result=self.select_avatar(ctx,target);
                         match &result {
-                            Ok(())=>{self.switching=None;self.notice.clear();}
-                            Err(error)=>{self.notice=format!("{} {label}: {error}",super::i18n::tr("Не удалось загрузить"));eprintln!("{}",self.notice);}
+                            Ok(()) => self.switching = None,
+                            Err(error) => eprintln!("{} {label}: {error}", super::i18n::tr("Не удалось загрузить")),
                         }
                         self.avatar_status=Some(Status::finished(&label,result));
                         // Continue revealing the old model on failure as well.
