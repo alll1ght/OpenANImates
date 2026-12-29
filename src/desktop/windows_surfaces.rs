@@ -261,6 +261,10 @@ mod tests {
 pub(super) struct SeatOrder { following:bool }
 impl SeatOrder {
     pub(super) fn update(&mut self,overlay:&Overlay,id:Option<&str>){
+        let foreground=unsafe{windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()};
+        self.place(overlay,id,foreground);
+    }
+    fn place(&mut self,overlay:&Overlay,id:Option<&str>,foreground:HWND){
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetWindow,GetWindowLongW,GW_HWNDPREV,GWL_EXSTYLE,WS_EX_TOPMOST,
             HWND_TOPMOST,HWND_NOTOPMOST,HWND_TOP,SWP_NOMOVE,SWP_NOOWNERZORDER,IsWindow,
@@ -277,11 +281,12 @@ impl SeatOrder {
             return;
         };
         self.following=true;
-        // A background process cannot always insert its ordinary window
-        // above the foreground window. Keep the desktop band while our
-        // support is foreground, then follow it down on the next focus change.
-        if unsafe{windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()}==w {
-            if !top(hwnd){set(HWND_TOPMOST);}
+        // Preserve the foreground workaround only at the band boundary.
+        // A NOACTIVATE cover can be above the support without taking focus.
+        let previous=unsafe{GetWindow(w,GW_HWNDPREV)};
+        if previous==hwnd {return;}
+        if foreground==w && !top(w) && (previous.is_null() || top(previous)) {
+            if previous.is_null(){set(HWND_TOPMOST);}else{set(previous);}
             return;
         }
         let band=top(w);
@@ -329,10 +334,15 @@ fn seated_order_tracks_cover_and_restores_topmost(){
         SetWindowPos(cover,support,0,0,0,0,flags);
         seat.update(&overlay,Some(&id));
         let above=GetWindow(support,GW_HWNDPREV)==pet && higher(support,cover);
+        // Inject foreground identity so the test never has to steal focus.
+        SetWindowPos(cover,HWND_TOPMOST,0,0,0,0,flags);
+        SetWindowPos(pet,HWND_TOPMOST,0,0,0,0,flags);
+        seat.place(&overlay,Some(&id),support);
+        let covered=higher(cover,pet) && higher(pet,support);
         DestroyWindow(support);
         seat.update(&overlay,Some(&id));
         let released=GetWindowLongW(pet,GWL_EXSTYLE) as u32 & WS_EX_TOPMOST!=0;
         DestroyWindow(pet);DestroyWindow(cover);
-        assert!(behind && above && released,"behind={behind} above={above} released={released}");
+        assert!(behind && above && covered && released,"covered={covered} behind={behind} above={above} released={released}");
     }
 }
