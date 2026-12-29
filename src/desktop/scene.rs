@@ -46,6 +46,13 @@ pub struct Model {
     /// Lowest point of the posed pelvis, in the same space as the rendered vertices.
     pub(super) ledge_support: Option<Vec3>,
     pub(super) feet: [Option<(Vec3, Vec3, f32)>; 2],
+    /// Pickup/release targets follow the avatar but not the try-on gesture itself.
+    pub(super) feet_ungestured: [Option<(Vec3, Vec3, f32)>; 2],
+    /// Posed, source-ordered corners of a loose shoe as if attached. Only populated
+    /// on request during fitting; not rendered, included in hits, or used for grounding.
+    pub(super) equip_shell: [Vec<Vec3>;2],
+    pub(super) shoe_sides:std::collections::HashMap<usize,usize>,
+    pub(super) wearable_faces: std::collections::HashMap<usize, super::wardrobe_interaction::Kind>,
     pub(super) soles: [Option<f32>; 2],
     pub(super) nylon_faces: std::collections::HashMap<usize, super::nylon::Face>,
     pub(super) nylon_masks: std::collections::HashMap<usize, std::sync::Arc<super::nylon::Mask>>,
@@ -114,6 +121,21 @@ pub(super) fn hit_test(faces: &[Projected], cursor: Option<Pos2>) -> Option<Opti
 }
 
 impl Model {
+    pub(super) fn extract_wearable_side(&self,kind:super::wardrobe_interaction::Kind,side:Option<usize>)->Option<Self>{
+        let mut out=Self{metre:self.metre,hide_shadow:true,materials:self.materials.iter().map(|m|super::material::MaterialSet{
+            samples:m.samples.clone(),masks:m.masks.clone(),mask_texture:m.mask_texture,
+        }).collect(), ..Default::default()};
+        for (i,f) in self.faces.iter().enumerate() {
+            if self.wearable_faces.get(&i)!=Some(&kind) || side.is_some_and(|s|self.shoe_sides.get(&i)!=Some(&s)){continue;}
+            out.faces.push(Face{target:None,..*f});
+            if let Some(tag)=self.fragment_faces.get(i){out.fragment_faces.push(*tag);}
+            out.surfaces.push(self.surfaces.get(i).copied().flatten());
+            out.draw_faces.push(self.draw_faces.get(i).copied().flatten());
+            out.lighting.push(self.lighting.get(i).copied().flatten());
+            out.indexed.push([u32::MAX;3]);
+        }
+        (!out.faces.is_empty()).then_some(out)
+    }
     pub(super) fn mannequin_turn_pivot(state: &Companion) -> Vec3 {
         vec3(-0.06525 * state.turn_style.sign(), 0., 0.0405)
     }

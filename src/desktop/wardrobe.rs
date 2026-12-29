@@ -18,6 +18,7 @@ pub enum Role {
     Stockings,
     Skin,
     Hair,
+    Footwear,
     Garment,
 }
 #[derive(Default, Clone)]
@@ -52,6 +53,7 @@ impl Tags {
                     Some("stockings") => Role::Stockings,
                     Some("skin") => Role::Skin,
                     Some("hair") => Role::Hair,
+                    Some("footwear" | "shoes") => Role::Footwear,
                     Some("garment") => Role::Garment,
                     _ => return Err("Неизвестная роль материала или меша".into()),
                 };
